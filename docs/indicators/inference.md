@@ -208,6 +208,51 @@ pbo_res = pa.pbo_cscv(strategy_matrix, n_splits=8)
 
 ---
 
+### `sample_uniqueness`, `label_end_times` & `CPCV`
+
+Overlapping labels (e.g. `triple_barrier_labels`, `trend_scanning_labels`) are not independent draws, and standard K-fold leaks them across folds. Following López de Prado (2018, Ch. 4, 7 & 12), `sample_uniqueness` measures how much each label shares its span with others, and `CPCV` builds leakage-free combinatorial train/test splits.
+
+**Label spans from the labelers.** The labelers report bar offsets, not end timestamps. `label_end_times(df, offset, time_col, group_by)` maps the row at position $s$ to `time_col` at position $s + \delta$ within its group: use `touch_bars` for triple-barrier labels and `optimal_window - 1` for trend-scanning labels. Null offsets give a null end.
+
+**Average uniqueness.** With $c_t$ labels active at bar $t$, label $i$ spanning the closed interval $[t_{i,0}, t_{i,1}]$ receives
+
+$$
+u_i = \frac{1}{|[t_{i,0}, t_{i,1}]|} \sum_{t = t_{i,0}}^{t_{i,1}} \frac{1}{c_t} \in (0, 1]
+$$
+
+computed with a difference array and prefix sums (no loop over bars), within each `group_by` asset. Rows with a null `end_col` are bars without a label, so passing one row per bar keeps the full bar grid. With `return_col`, the AFML return-attribution weight $w_i \propto |\sum_t r_t / c_t|$ (rescaled to sum to the number of labels) is added as `return_weight`.
+
+**Combinatorial Purged Cross-Validation.** The distinct timestamps are split into $N$ contiguous blocks (rows sharing a timestamp stay together), and all $\binom{N}{k}$ choices of $k$ test blocks are enumerated. The test predictions recombine into
+
+$$
+\varphi[N, k] = \frac{k}{N}\binom{N}{k} = \binom{N-1}{k-1}
+$$
+
+complete backtest paths (`path_matrix()`, `assemble_paths()`). A training label is **purged** when its closed interval overlaps the closed interval of any test label ($t_{j,1} \ge t_{i,0}$ and $t_{j,0} \le t_{i,1}$), and **embargoed** when its `time_col` timestamp is one of the $h$ timestamps right after a test block ($h$ = `embargo_bars` or $\lceil \text{embargo\_pct} \cdot T \rceil$). `strategy_matrix()` turns per-split out-of-sample returns of several strategies into the $(T, N)$ matrix consumed by `pbo_cscv` (one path, or the average across paths).
+
+- **Parameters**: `label_end_times(df, offset, time_col, group_by=None, end_col="t1")`; `sample_uniqueness(df, start_col="t0", end_col="t1", group_by=None, return_col=None)`; `CPCV(n_splits=6, n_test_splits=2, embargo_bars=0, embargo_pct=None)` with `.split(df, start_col="t0", end_col="t1", time_col=None)` yielding `CPCVSplit(combination_id, test_groups, train_idx, test_idx, path_id)`, and `.strategy_matrix(splits, strategies, path=None)`.
+- **Citation**: López de Prado (2018).
+
+```python
+import numpy as np
+import polars as pl
+import polars_anta as pa
+
+rng = np.random.default_rng(7)
+bars = pl.DataFrame({"t": np.arange(240), "close": 100.0 + np.cumsum(rng.normal(0.0, 1.0, 240))})
+bars = bars.with_columns(pa.triple_barrier_labels("close", horizon=5).alias("tb"))
+labels = pa.label_end_times(bars, pl.col("tb").struct.field("touch_bars"), time_col="t")
+weights = pa.sample_uniqueness(labels, start_col="t", end_col="t1")
+
+events = labels.drop_nulls("t1")
+cv = pa.CPCV(n_splits=6, n_test_splits=2, embargo_bars=3)
+splits = list(cv.split(events, start_col="t", end_col="t1"))
+oos = {f"s{k}": [rng.normal(size=s.test_idx.size) for s in splits] for k in range(4)}
+pbo = pa.pbo_cscv(cv.strategy_matrix(splits, oos), n_splits=8)
+```
+
+---
+
 ### `empirical_bayes_shrinkage`
 
 Applies Efron–Morris (1975) and Jensen, Kelly & Pedersen (2023) Empirical-Bayes hierarchical normal shrinkage across $K$ noisy factor estimates $\hat{\theta}_i$ with standard errors $s_i$:
@@ -426,6 +471,7 @@ Exact Combinatorially Symmetric Cross-Validation ($S = 16$, $\binom{16}{8} = 12,
 - Romano, J. P., & Wolf, M. (2016). Efficient Computation of Adjusted p-Values for Resampling-Based Stepdown Multiple Testing. *Statistics & Probability Letters*, 113, 38–40.
 - Hansen, P. R. (2005). A Test for Superior Predictive Ability. *Journal of Business & Economic Statistics*, 23(4), 365–380.
 - Bailey, D. H., Borwein, J. M., López de Prado, M., & Zhu, Q. J. (2017). The Probability of Backtest Overfitting. *Journal of Computational Finance*, 20(4), 39–69.
+- López de Prado, M. (2018). *Advances in Financial Machine Learning*. Wiley.
 - Efron, B., & Morris, C. (1975). Data Analysis Using Stein's Estimator and Its Generalizations. *JASA*, 70(350), 311–319.
 - Jensen, T. I., Kelly, B., & Pedersen, L. H. (2023). Is There a Replication Crisis in Finance? *Journal of Finance*, 78(5), 2465–2518.
 - Harvey, C. R., Liu, Y., & Zhu, H. (2016). … and the Cross-Section of Expected Returns. *Review of Financial Studies*, 29(1), 5–68.

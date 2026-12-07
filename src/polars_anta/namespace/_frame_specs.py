@@ -52,6 +52,8 @@ _FRAME_PASSTHROUGHS: tuple[tuple[Callable[..., Any], str | None], ...] = (
     (inference.long_short_returns, None),
     (inference.falsify_factors, None),
     (inference.sweep_robustness, None),
+    (inference.label_end_times, None),
+    (inference.sample_uniqueness, None),
     (conditioning.neutralize_panel, None),
     (conditioning.orthogonalize_panel, None),
     (conditioning.collinearity_summary, None),

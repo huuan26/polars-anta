@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import math
 
 import numpy as np
@@ -11,6 +12,8 @@ import pytest
 import polars_anta as pa
 from polars_anta.evaluation import _newey_west_lrv, _nw_auto_lag
 from polars_anta.inference import (
+    CPCV,
+    CPCVSplit,
     FalsificationResult,
     _bootstrap_means,
     _normal_cdf,
@@ -27,10 +30,12 @@ from polars_anta.inference import (
     empirical_bayes_shrinkage,
     falsify_factors,
     ic_matrix,
+    label_end_times,
     long_short_returns,
     oos_r2,
     pbo_cscv,
     romano_wolf,
+    sample_uniqueness,
     spa_test,
     stationary_bootstrap_indices,
     sweep_robustness,
@@ -567,6 +572,10 @@ def test_namespace_and_exports_parity() -> None:
         "spa_test",
         "pbo_cscv",
         "empirical_bayes_shrinkage",
+        "label_end_times",
+        "sample_uniqueness",
+        "CPCV",
+        "CPCVSplit",
         "oos_r2",
         "clark_west_test",
         "diebold_mariano_test",
@@ -725,3 +734,355 @@ def test_inference_edge_cases_and_validation_complete() -> None:
         falsify_factors(df_p, [], "r", group_by="date")
     with pytest.raises(ValueError, match="time_col"):
         sweep_robustness(df_p, {"a": "f1", "b": "f1"}, time_col="missing")
+
+
+def _brute_uniqueness(t0: np.ndarray, t1: np.ndarray) -> np.ndarray:
+    """Reference bar-by-bar average uniqueness over the integer bar grid."""
+    bars = np.arange(int(t1.max()) + 1)
+    conc = ((bars[None, :] >= t0[:, None]) & (bars[None, :] <= t1[:, None])).sum(axis=0)
+    return np.array([np.mean(1.0 / conc[a : b + 1]) for a, b in zip(t0, t1, strict=True)])
+
+
+def test_sample_uniqueness_exact_values() -> None:
+    """Test sample_uniqueness against hand values, a brute-force reference, and panel isolation."""
+    # Bars 0..6, labels [0, 4], [2, 6], [4, 4]: c_t = 1, 1, 2, 2, 3, 1, 1
+    df = pl.DataFrame(
+        {
+            "t0": [0, 1, 2, 3, 4, 5, 6],
+            "t1": [4, None, 6, None, 4, None, None],
+            "r": [0.1, 0.2, -0.1, 0.05, 0.3, 0.0, -0.2],
+        }
+    )
+    out = sample_uniqueness(df, return_col="r")
+    np.testing.assert_allclose(
+        out["uniqueness"].drop_nulls().to_numpy(), [2.0 / 3.0, 2.0 / 3.0, 1.0 / 3.0], rtol=1e-12
+    )
+    # |sum r_t / c_t| = 0.375, 0.125, 0.1, rescaled to sum to 3
+    np.testing.assert_allclose(
+        out["return_weight"].drop_nulls().to_numpy(), [1.875, 0.625, 0.5], rtol=1e-12
+    )
+    assert out["uniqueness"].null_count() == 4 and out.columns[:3] == df.columns
+
+    rng = np.random.default_rng(58)
+    t0 = np.arange(200)
+    t1 = t0 + rng.integers(0, 15, size=200)
+    n_bars = int(t1.max()) + 1
+    # Trailing bars past the last label start carry a null end so the bar grid stays complete
+    bars = pl.DataFrame({"t0": np.arange(n_bars), "t1": [*t1, *[None] * (n_bars - 200)]})
+    u = sample_uniqueness(bars)["uniqueness"].drop_nulls().to_numpy()
+    np.testing.assert_allclose(u, _brute_uniqueness(t0, t1), rtol=1e-12)
+    assert math.isclose(float(np.sum(u * (t1 - t0 + 1))), float(n_bars), rel_tol=1e-12)
+
+    assert sample_uniqueness(pl.DataFrame({"t0": [0, 2, 4], "t1": [1, 3, 5]}))[
+        "uniqueness"
+    ].to_list() == [1.0, 1.0, 1.0]
+    full = sample_uniqueness(pl.DataFrame({"t0": [0, 0, 0, 0], "t1": [9, 9, 9, 9]}))
+    np.testing.assert_allclose(full["uniqueness"].to_numpy(), 0.25, rtol=1e-12)
+
+    panel = pl.concat(
+        [
+            bars.with_columns(pl.lit("a").alias("ticker")),
+            pl.DataFrame({"t0": t0, "t1": t0, "ticker": "b"}),
+        ]
+    )
+    shuffled = panel.sample(fraction=1.0, shuffle=True, seed=1)
+    by_ticker = sample_uniqueness(shuffled, group_by="ticker").sort("ticker", "t0")
+    np.testing.assert_allclose(
+        by_ticker.filter(pl.col("ticker") == "a")["uniqueness"].drop_nulls().to_numpy(), u
+    )
+    np.testing.assert_allclose(
+        by_ticker.filter(pl.col("ticker") == "b")["uniqueness"].to_numpy(), 1.0, rtol=1e-12
+    )
+    pooled = sample_uniqueness(panel).filter(pl.col("ticker") == "b")["uniqueness"]
+    assert pooled.max() < 1.0
+
+    base = pl.datetime(2024, 1, 1)
+    dt_bars = bars.with_columns(
+        (base + pl.duration(days=pl.col("t0"))).alias("t0"),
+        (base + pl.duration(days=pl.col("t1"))).alias("t1"),
+    )
+    np.testing.assert_allclose(
+        sample_uniqueness(dt_bars.lazy())["uniqueness"].drop_nulls().to_numpy(), u
+    )
+    assert sample_uniqueness(df).equals(df.anta.sample_uniqueness())
+    assert sample_uniqueness(df).equals(df.ta.sample_uniqueness())
+    assert sample_uniqueness(df).equals(df.lazy().anta.sample_uniqueness())
+
+    with pytest.raises(ValueError, match="not found"):
+        sample_uniqueness(df, end_col="missing")
+    with pytest.raises(ValueError, match="at least one row"):
+        sample_uniqueness(df.clear())
+    with pytest.raises(ValueError, match="null"):
+        sample_uniqueness(pl.DataFrame({"t0": [0, None], "t1": [1, 2]}))
+    with pytest.raises(ValueError, match="non-null label end"):
+        sample_uniqueness(
+            pl.DataFrame(
+                {"t0": [0, 1], "t1": [None, None]}, schema={"t0": pl.Int64, "t1": pl.Int64}
+            )
+        )
+    with pytest.raises(ValueError, match="greater than or equal"):
+        sample_uniqueness(pl.DataFrame({"t0": [0, 3], "t1": [1, 2]}))
+    with pytest.raises(ValueError, match="same dtype"):
+        sample_uniqueness(pl.DataFrame({"t0": [0, 1], "t1": [1.0, 2.0]}))
+    with pytest.raises(ValueError, match="NaN"):
+        sample_uniqueness(pl.DataFrame({"t0": [0.0, 1.0], "t1": [float("nan"), 2.0]}))
+    with pytest.raises(ValueError, match="temporal or numeric"):
+        sample_uniqueness(pl.DataFrame({"t0": ["a"], "t1": ["b"]}))
+    with pytest.raises(ValueError, match="unique start_col"):
+        sample_uniqueness(
+            pl.DataFrame({"t0": [0, 0], "t1": [1, 2], "r": [0.1, 0.2]}), return_col="r"
+        )
+    with pytest.raises(ValueError, match="infinite"):
+        sample_uniqueness(
+            pl.DataFrame({"t0": [0, 1], "t1": [1, 2], "r": [0.1, float("inf")]}), return_col="r"
+        )
+    zero_ret = pl.DataFrame({"t0": [0, 1], "t1": [1, 2], "r": [0.0, 0.0]})
+    assert sample_uniqueness(zero_ret, return_col="r")["return_weight"].to_list() == [0.0, 0.0]
+    tiny_ret = pl.DataFrame({"t0": [0, 2], "t1": [0, 2], "r": [1e-310, 3e-310]})
+    np.testing.assert_allclose(
+        sample_uniqueness(tiny_ret, return_col="r")["return_weight"].to_numpy(), [0.5, 1.5]
+    )
+    row_named = pl.DataFrame({"__row": ["a", "a", "b"], "t0": [0, 1, 0], "t1": [1, 2, 1]})
+    np.testing.assert_allclose(
+        sample_uniqueness(row_named, group_by="__row")["uniqueness"].to_numpy(), [0.75, 0.75, 1.0]
+    )
+
+
+def test_cpcv_combinatorics_and_path_reconstruction() -> None:
+    """Test C(N, k) splits, phi = C(N-1, k-1) = k/N * C(N, k) paths, and exact path assembly."""
+    for n_s, k in [(2, 1), (5, 1), (6, 2), (8, 3), (10, 9)]:
+        cv = CPCV(n_splits=n_s, n_test_splits=k)
+        assert cv.n_combinations == math.comb(n_s, k)
+        assert cv.n_paths == math.comb(n_s - 1, k - 1) == k * math.comb(n_s, k) // n_s
+        combos = list(itertools.combinations(range(n_s), k))
+        paths = cv.path_matrix()
+        assert paths.shape == (cv.n_paths, n_s)
+        for p in range(cv.n_paths):
+            assert all(g in combos[paths[p, g]] for g in range(n_s))
+        assert np.array_equal(np.bincount(paths.ravel()), np.full(len(combos), k))
+
+    cv = CPCV(n_splits=6, n_test_splits=2)
+    df = pl.DataFrame({"t0": np.arange(62), "t1": np.arange(62)})
+    splits = list(cv.split(df))
+    assert len(splits) == 15 and all(isinstance(s, CPCVSplit) for s in splits)
+    sizes = [11, 11, 10, 10, 10, 10]
+    first = splits[0]
+    assert first.test_groups == (0, 1) and first.test_idx.tolist() == list(range(22))
+    assert first.train_idx.tolist() == list(range(22, 62))
+    for s in splits:
+        assert s.path_id.shape == s.test_idx.shape
+        assert np.intersect1d(s.train_idx, s.test_idx).size == 0
+        assert s.train_idx.size + s.test_idx.size == 62
+        assert s.test_idx.size == sum(sizes[g] for g in s.test_groups)
+
+    preds = [np.full(s.test_idx.size, float(s.combination_id)) for s in splits]
+    paths_mat = cv.assemble_paths(splits, preds)
+    assert paths_mat.shape == (62, 5) and not np.isnan(paths_mat).any()
+    block = np.repeat(np.arange(6), sizes)
+    np.testing.assert_array_equal(paths_mat, cv.path_matrix()[:, block].T.astype(np.float64))
+    assert np.isnan(cv.assemble_paths(splits[:1], preds[:1])[:, 1:]).all()
+
+
+def test_cpcv_purging_and_embargo() -> None:
+    """Test exact purge/embargo sets, zero train/test label overlap, and panel block integrity."""
+    df = pl.DataFrame({"t0": np.arange(12), "t1": np.minimum(np.arange(12) + 1, 11)})
+    # Block 1 = rows 4..7 with labels covering [4, 8]: purge rows 3 (t1 = 4) and 8 (t0 = 8)
+    split_1 = list(CPCV(n_splits=3, n_test_splits=1).split(df))[1]
+    assert split_1.train_idx.tolist() == [0, 1, 2, 9, 10, 11]
+
+    # Test labels [0, 1], [1, 1], [10, 11]: only [9, 10] touches them, the gap labels stay
+    gap = pl.DataFrame(
+        {"date": [0, 1, 2, 3, 4, 5], "t0": [0, 10, 1, 3, 5, 9], "t1": [1, 11, 1, 4, 9, 10]}
+    )
+    gap_split = next(CPCV(n_splits=2, n_test_splits=1).split(gap, time_col="date"))
+    assert gap_split.train_idx.tolist() == [3, 4]
+
+    # Disjoint point labels away from the date values isolate the embargo on the date grid
+    points = pl.DataFrame(
+        {"date": np.arange(10), "t0": np.arange(100, 110), "t1": np.arange(100, 110)}
+    )
+    for cv, dropped in [
+        (CPCV(5, 1, embargo_bars=1), [2]),
+        (CPCV(5, 1, embargo_bars=3), [2, 3, 4]),
+        (CPCV(5, 1, embargo_pct=0.2), [2, 3]),
+    ]:
+        first = next(cv.split(points, time_col="date"))
+        assert first.train_idx.tolist() == [d for d in range(2, 10) if d not in dropped]
+    middle = list(CPCV(5, 1, embargo_bars=1).split(points, time_col="date"))[2]
+    assert middle.train_idx.tolist() == [0, 1, 2, 3, 7, 8, 9]
+    last = list(CPCV(5, 1, embargo_bars=3).split(points, time_col="date"))[4]
+    assert last.train_idx.tolist() == list(range(8))
+
+    rng = np.random.default_rng(7)
+    t0 = np.arange(300)
+    t1 = t0 + rng.integers(0, 20, size=300)
+    h = 4
+    rand_df = pl.DataFrame({"t0": t0, "t1": t1})
+    for s in CPCV(n_splits=6, n_test_splits=2, embargo_bars=h).split(rand_df):
+        overlap = (t1[:, None] >= t0[None, s.test_idx]) & (t0[:, None] <= t1[None, s.test_idx])
+        embargo = np.zeros(300, dtype=bool)
+        for g in s.test_groups:
+            embargo |= (t0 > 50 * g + 49) & (t0 <= 50 * g + 49 + h)
+        is_test = np.isin(np.arange(300), s.test_idx)
+        expected = np.flatnonzero(~is_test & ~overlap.any(axis=1) & ~embargo)
+        assert np.array_equal(s.train_idx, expected)
+
+    overlapping = pl.DataFrame({"t0": np.arange(20), "t1": np.full(20, 19)})
+    assert all(s.train_idx.size == 0 for s in CPCV(4, 1).split(overlapping))
+
+    panel = pl.DataFrame(
+        {
+            "date": np.repeat(np.arange(30), 3),
+            "asset": np.tile([0, 1, 2], 30),
+            "t1": np.repeat(np.arange(30), 3) + 2,
+        }
+    ).sample(fraction=1.0, shuffle=True, seed=3)
+    dates = panel["date"].to_numpy()
+    for s in CPCV(n_splits=5, n_test_splits=2, embargo_bars=1).split(
+        panel, start_col="date", end_col="t1", time_col="date"
+    ):
+        assert s.test_idx.size == 36
+        assert np.intersect1d(dates[s.test_idx], dates[s.train_idx]).size == 0
+        assert np.all(np.isin(dates[s.test_idx] // 6, s.test_groups))
+        tr, te = dates[s.train_idx], dates[s.test_idx]
+        assert not np.any((tr[:, None] + 2 >= te[None, :]) & (tr[:, None] <= te[None, :] + 2))
+        assert all(6 * g + 6 not in tr for g in s.test_groups)
+
+    base = pl.datetime(2024, 1, 1)
+    dt_df = rand_df.with_columns(
+        (base + pl.duration(days=pl.col("t0"))).alias("t0"),
+        (base + pl.duration(days=pl.col("t1"))).alias("t1"),
+    )
+    for s_int, s_dt in zip(
+        CPCV(6, 2, embargo_bars=h).split(rand_df),
+        CPCV(6, 2, embargo_bars=h).split(dt_df.lazy()),
+        strict=True,
+    ):
+        assert np.array_equal(s_int.train_idx, s_dt.train_idx)
+        assert np.array_equal(s_int.path_id, s_dt.path_id)
+
+
+def test_labelers_feed_uniqueness_and_cpcv() -> None:
+    """Test triple-barrier and trend-scanning output through label_end_times, weights, and CPCV."""
+    rng = np.random.default_rng(21)
+    n = 120
+    days = pl.date_range(pl.date(2024, 1, 1), pl.date(2024, 4, 29), eager=True)
+    bars = pl.DataFrame(
+        {
+            "ticker": ["a"] * n + ["b"] * n,
+            "date": pl.concat([days, days]),
+            "close": 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.01, size=2 * n))),
+        }
+    ).with_columns(
+        pa.triple_barrier_labels("close", horizon=6, vol_period=5).over("ticker").alias("tb"),
+        pa.trend_scanning_labels("close", min_window=3, max_window=8).over("ticker").alias("ts"),
+    )
+    offsets = {
+        "triple_barrier": pl.col("tb").struct.field("touch_bars"),
+        "trend_scanning": pl.col("ts").struct.field("optimal_window") - 1,
+    }
+    for offset in offsets.values():
+        labelled = label_end_times(bars, offset, time_col="date", group_by="ticker")
+        assert labelled["t1"].null_count() == bars.select(offset.is_null().sum()).item()
+        weights = sample_uniqueness(labelled, start_col="date", end_col="t1", group_by="ticker")
+        for ticker in ("a", "b"):
+            sub = weights.filter(pl.col("ticker") == ticker)
+            pos = np.arange(n)
+            delta = sub.select(offset).to_series().to_numpy()
+            has_label = ~np.isnan(delta.astype(np.float64))
+            np.testing.assert_allclose(
+                sub["uniqueness"].drop_nulls().to_numpy(),
+                _brute_uniqueness(pos[has_label], pos[has_label] + delta[has_label].astype(int)),
+                rtol=1e-12,
+            )
+
+        events = labelled.drop_nulls("t1")
+        ev_t0 = events["date"].to_physical().to_numpy()
+        ev_t1 = events["t1"].to_physical().to_numpy()
+        for s in CPCV(n_splits=5, n_test_splits=2, embargo_bars=2).split(
+            events, start_col="date", end_col="t1"
+        ):
+            tr0, tr1 = ev_t0[s.train_idx], ev_t1[s.train_idx]
+            te0, te1 = ev_t0[s.test_idx], ev_t1[s.test_idx]
+            assert not np.any((tr1[:, None] >= te0[None, :]) & (tr0[:, None] <= te1[None, :]))
+
+    simple = pl.DataFrame(
+        {"g": ["x", "x", "x", "y", "y"], "d": [0, 1, 2, 0, 1], "o": [1, None, 1, 1, 0]}
+    )
+    out = label_end_times(simple.lazy(), "o", time_col="d", group_by="g", end_col="end")
+    assert out["end"].to_list() == [1, None, None, 1, 1]
+    assert out.equals(simple.ta.label_end_times("o", time_col="d", group_by="g", end_col="end"))
+    with pytest.raises(ValueError, match="sorted"):
+        label_end_times(simple, "o", time_col="d")
+    with pytest.raises(ValueError, match="non-negative"):
+        label_end_times(simple, pl.col("o") - 2, time_col="d", group_by="g")
+
+
+def test_cpcv_strategy_matrix_feeds_pbo_cscv() -> None:
+    """Test CPCV.strategy_matrix path selection, path averaging, and the pbo_cscv bridge."""
+    rng = np.random.default_rng(12)
+    n_obs, n_strat = 480, 10
+    df = pl.DataFrame({"t0": np.arange(n_obs), "t1": np.minimum(np.arange(n_obs) + 2, n_obs - 1)})
+    cv = CPCV(n_splits=6, n_test_splits=2, embargo_bars=2)
+    splits = list(cv.split(df))
+    drift = np.where(np.arange(n_strat) == 0, 0.4, 0.0)
+    strategies = {
+        f"s{k}": [drift[k] + rng.normal(0.0, 1.0, size=s.test_idx.size) for s in splits]
+        for k in range(n_strat)
+    }
+    mat = cv.strategy_matrix(splits, strategies)
+    assert mat.shape == (n_obs, n_strat) and mat.columns == list(strategies)
+    paths_s1 = cv.assemble_paths(splits, strategies["s1"])
+    np.testing.assert_allclose(mat["s1"].to_numpy(), paths_s1.mean(axis=1), rtol=1e-12)
+    np.testing.assert_allclose(
+        cv.strategy_matrix(splits, strategies, path=3)["s1"].to_numpy(), paths_s1[:, 3]
+    )
+
+    res = pbo_cscv(mat, n_splits=8)
+    assert res["n_strategies"] == n_strat
+    assert float(res["pbo"]) < 0.10
+
+    with pytest.raises(ValueError, match="strategies"):
+        cv.strategy_matrix(splits, {})
+    with pytest.raises(ValueError, match="path"):
+        cv.strategy_matrix(splits, strategies, path=cv.n_paths)
+
+
+def test_cpcv_validation() -> None:
+    """Test CPCV constructor, split, and assemble_paths ValueError guards."""
+    with pytest.raises(ValueError, match="n_splits"):
+        CPCV(n_splits=1, n_test_splits=1)
+    with pytest.raises(ValueError, match="n_test_splits"):
+        CPCV(n_splits=4, n_test_splits=0)
+    with pytest.raises(ValueError, match="n_test_splits"):
+        CPCV(n_splits=4, n_test_splits=4)
+    with pytest.raises(ValueError, match="embargo_bars"):
+        CPCV(embargo_bars=-1)
+    with pytest.raises(ValueError, match="embargo_pct"):
+        CPCV(embargo_pct=1.0)
+    with pytest.raises(ValueError, match="only one"):
+        CPCV(embargo_bars=2, embargo_pct=0.1)
+
+    cv = CPCV(n_splits=4, n_test_splits=2)
+    with pytest.raises(ValueError, match="at least n_splits=4 distinct"):
+        list(cv.split(pl.DataFrame({"t0": [0, 0, 1, 2], "t1": [0, 0, 1, 2]})))
+    with pytest.raises(ValueError, match="null"):
+        list(cv.split(pl.DataFrame({"t0": [0, 1, 2, 3], "t1": [0, None, 2, 3]})))
+    with pytest.raises(ValueError, match="greater than or equal"):
+        list(cv.split(pl.DataFrame({"t0": [0, 1, 2, 3], "t1": [0, 0, 2, 3]})))
+    with pytest.raises(ValueError, match="same dtype"):
+        list(
+            cv.split(
+                pl.DataFrame({"t0": [0, 1, 2, 3], "t1": [0, 1, 2, 3], "d": [0.0, 1.0, 2.0, 3.0]}),
+                time_col="d",
+            )
+        )
+
+    df = pl.DataFrame({"t0": np.arange(8), "t1": np.arange(8)})
+    splits = list(cv.split(df))
+    with pytest.raises(ValueError, match="same length"):
+        cv.assemble_paths(splits, [])
+    with pytest.raises(ValueError, match="must not be empty"):
+        cv.assemble_paths([], [])
+    with pytest.raises(ValueError, match="shape"):
+        cv.assemble_paths(splits[:1], [np.zeros(1)])

@@ -11,6 +11,7 @@ tailored to financial time series and panel factor selection:
 2. **Backtest overfitting & selection bias**:
    - :func:`pbo_cscv`
    - :func:`empirical_bayes_shrinkage`
+   - :func:`label_end_times`, :func:`sample_uniqueness`, :class:`CPCV` & :class:`CPCVSplit`
 3. **Out-of-sample predictability & structural stability**:
    - :func:`oos_r2` & :func:`clark_west_test`
    - :func:`diebold_mariano_test`
@@ -50,6 +51,7 @@ from ._panel import (
     long_short_returns,
     sweep_robustness,
 )
+from ._purged_cv import CPCV, CPCVSplit, label_end_times, sample_uniqueness
 from ._validation import (
     _normal_cdf as _normal_cdf,
 )
@@ -71,6 +73,10 @@ __all__ = [
     "spa_test",
     "pbo_cscv",
     "empirical_bayes_shrinkage",
+    "label_end_times",
+    "sample_uniqueness",
+    "CPCV",
+    "CPCVSplit",
     "oos_r2",
     "clark_west_test",
     "diebold_mariano_test",

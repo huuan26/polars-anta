@@ -292,3 +292,97 @@ def test_conditioning_validation_errors() -> None:
         collinearity_summary(df, [])
     with pytest.raises(ValueError, match="At least 2"):
         collinearity_summary(pl.DataFrame({"x": [1.0]}), ["x"])
+
+
+def _wls_panel(seed: int = 70) -> pl.DataFrame:
+    """Unbalanced panel: dates of different sizes, a sector missing on one date, skewed weights."""
+    rng = np.random.default_rng(seed)
+    rows: list[dict[str, object]] = []
+    for d, n_t, sectors in ((0, 60, "ABC"), (1, 45, "ABCD"), (2, 70, "ABD")):
+        sec = rng.choice(list(sectors), size=n_t)
+        beta = rng.normal(1.0, 0.4, size=n_t)
+        size = rng.normal(10.0, 2.0, size=n_t)
+        weight = np.sqrt(np.exp(rng.normal(8.0, 1.5, size=n_t)))
+        signal = 1.5 * beta - 0.8 * size + rng.standard_normal(n_t) * (1 + 10 / weight)
+        for i in range(n_t):
+            rows.append(
+                {
+                    "date": d,
+                    "sector": sec[i],
+                    "beta": beta[i],
+                    "size": size[i],
+                    "w": weight[i],
+                    "f": signal[i],
+                }
+            )
+    return pl.DataFrame(rows)
+
+
+def _wls_reference(day: pl.DataFrame) -> np.ndarray:
+    """Exact WLS residual of f on sector dummies and both risks, solved directly."""
+    dummies = day["sector"].to_dummies().to_numpy().astype(float)
+    x = np.column_stack([dummies, day["beta"].to_numpy(), day["size"].to_numpy()])
+    y = day["f"].to_numpy()
+    root_w = np.sqrt(day["w"].to_numpy())
+    coef, *_ = np.linalg.lstsq(x * root_w[:, None], y * root_w, rcond=None)
+    return y - x @ coef
+
+
+def test_neutralize_panel_wls_matches_direct_weighted_regression() -> None:
+    panel = _wls_panel()
+    out = neutralize_panel(
+        panel,
+        ["f"],
+        risk_cols=["beta", "size"],
+        group_col="sector",
+        standardize=False,
+        weights_col="w",
+    )
+    for d in range(3):
+        day = out.filter(pl.col("date") == d)
+        np.testing.assert_allclose(day["f_neut"].to_numpy(), _wls_reference(day), atol=1e-10)
+
+
+def test_neutralize_panel_wls_residual_is_weighted_orthogonal_to_every_regressor() -> None:
+    out = neutralize_panel(
+        _wls_panel(),
+        ["f"],
+        risk_cols=["beta", "size"],
+        group_col="sector",
+        standardize=True,
+        weights_col="w",
+    )
+    for d in range(3):
+        day = out.filter(pl.col("date") == d)
+        dummies = day["sector"].to_dummies().to_numpy().astype(float)
+        x = np.column_stack([dummies, day["beta"].to_numpy(), day["size"].to_numpy()])
+        e = day["f_neut"].to_numpy()
+        assert np.max(np.abs(x.T @ (day["w"].to_numpy() * e))) < 1e-10
+        # equal-weight orthogonality does not hold: the weights change the answer
+        assert np.max(np.abs(x.T @ e)) > 1e-3
+
+
+def test_neutralize_panel_constant_weights_reproduce_equal_weights() -> None:
+    panel = _wls_panel().with_columns(pl.lit(5.0).alias("const"))
+    kwargs = dict(risk_cols=["beta", "size"], group_col="sector", ridge=0.1)
+    plain = neutralize_panel(panel, ["f"], **kwargs)["f_neut"].to_numpy()
+    weighted = neutralize_panel(panel, ["f"], weights_col="const", **kwargs)["f_neut"].to_numpy()
+    np.testing.assert_allclose(weighted, plain, rtol=0, atol=1e-12)
+
+
+def test_neutralize_panel_rows_without_a_usable_weight_are_left_out() -> None:
+    panel = _wls_panel().with_row_index("i")
+    bad = {0: None, 1: 0.0, 2: -3.0, 3: float("nan")}
+    broken = panel.with_columns(
+        pl.when(pl.col("i").is_in(list(bad)))
+        .then(pl.col("i").replace_strict(bad, default=None, return_dtype=pl.Float64))
+        .otherwise(pl.col("w"))
+        .alias("w")
+    )
+    kwargs = dict(risk_cols=["beta", "size"], group_col="sector", weights_col="w")
+    out = neutralize_panel(broken, ["f"], **kwargs)
+    assert out.filter(pl.col("i") < 4)["f_neut"].null_count() == 4
+    dropped = neutralize_panel(panel.filter(pl.col("i") >= 4), ["f"], **kwargs)
+    np.testing.assert_allclose(
+        out.filter(pl.col("i") >= 4)["f_neut"].to_numpy(), dropped["f_neut"].to_numpy(), atol=1e-12
+    )

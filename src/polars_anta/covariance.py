@@ -14,6 +14,7 @@ __all__ = [
     "exponential_covariance",
     "ledoit_wolf_shrinkage",
     "marchenko_pastur_denoise",
+    "nonlinear_shrinkage_qis",
 ]
 
 
@@ -249,3 +250,110 @@ def marchenko_pastur_denoise(
     np.fill_diagonal(c_denoised, 1.0)
     cov_denoised = c_denoised * denom_sd
     return nearest_spd(cov_denoised, eps=eps)
+
+
+def nonlinear_shrinkage_qis(
+    data: np.ndarray | pl.DataFrame | pl.LazyFrame,
+    assume_centered: bool = False,
+    bandwidth: float | None = None,
+    exclude: Sequence[str] = (),
+    eps: float = 1e-8,
+) -> np.ndarray:
+    """Analytical Quadratic-Inverse Shrinkage (Ledoit & Wolf, 2022) in pure NumPy.
+
+    Computes the closed-form nonlinear eigenvalue shrinkage estimator on the
+    inverse sample eigenvalues ``inv_lam_j = 1 / lam_j`` of the top
+    ``m = min(n, K)`` positive eigenvalues of ``S = X_c^T X_c / n`` (where
+    ``n = T - 1`` when demeaned, ``n = T`` if ``assume_centered=True``, and
+    ``c = K / n``).
+
+    With Cauchy-smoothed Stieltjes real and imaginary parts ``theta_i`` and
+    ``A_theta_i`` using adaptive bandwidth
+    ``h = min(c^2, c^-2)^0.35 * K^(-0.35)``:
+
+    - Full-rank regime (``K <= n``, ``c <= 1``):
+
+          delta_i = 1 / (inv_lam_i * ((1 - c + c * theta_i)^2 + (c * A_theta_i)^2))
+
+    - Rank-deficient regime (``K > n``, ``c > 1``):
+
+          delta_pos_i = 1 / (inv_lam_i * (theta_i^2 + A_theta_i^2))
+          delta_null  = 1 / ((c - 1) * mean(inv_lam))
+
+    The shrunk spectrum is rescaled to preserve ``tr(S)`` and projected onto
+    the SPD cone via :func:`nearest_spd`. One eigendecomposition plus
+    vectorized ``m x m`` NumPy arithmetic: zero SciPy, zero iterative
+    optimization, and zero Python loops over observations.
+
+    Parameters
+    ----------
+    data:
+        (T, K) observation matrix or Polars frame; non-finite rows are dropped.
+    assume_centered:
+        If True, rows are treated as already demeaned (``n = T``); otherwise
+        column means are subtracted (``n = T - 1``).
+    bandwidth:
+        Optional positive relative bandwidth overriding the Ledoit-Wolf (2022)
+        default ``min(c^2, c^-2)^0.35 * K^(-0.35)``.
+    exclude:
+        Column names removed from a Polars frame before estimation.
+    eps:
+        Positive floor for eigenvalues and SPD projection.
+    """
+    if bandwidth is not None and (not np.isfinite(bandwidth) or bandwidth <= 0.0):
+        raise ValueError("bandwidth must be a positive finite number")
+    x = _extract_2d_obs(data, exclude=exclude, min_rows=2)
+    t_obs, k_cols = x.shape
+    if not assume_centered:
+        x = x - np.mean(x, axis=0, keepdims=True)
+
+    n_eff = t_obs if assume_centered else t_obs - 1
+    n_f = float(n_eff)
+    s_cov = (x.T @ x) / n_f
+    s_cov = 0.5 * (s_cov + s_cov.T)
+
+    if k_cols == 1:
+        return nearest_spd(s_cov, eps=eps)
+
+    lam, eigvecs = np.linalg.eigh(s_cov)
+    lam = np.maximum(lam, 0.0)
+    lam_max = float(lam[-1])
+    if lam_max <= eps:
+        return nearest_spd(s_cov, eps=eps)
+
+    m = min(n_eff, k_cols)
+    lam_floor = max(lam_max * 1e-12, float(eps))
+    lam_pos = np.maximum(lam[k_cols - m :], lam_floor)
+    inv_lam = 1.0 / lam_pos
+
+    c_ratio = float(k_cols) / n_f
+    if bandwidth is None:
+        rel_bw = (min(c_ratio * c_ratio, 1.0 / (c_ratio * c_ratio)) ** 0.35) / (
+            float(k_cols) ** 0.35
+        )
+    else:
+        rel_bw = float(bandwidth)
+
+    diff = inv_lam[None, :] - inv_lam[:, None]
+    h_j = rel_bw * inv_lam[None, :]
+    denom_k = diff * diff + h_j * h_j
+
+    theta = np.mean(inv_lam[None, :] * diff / denom_k, axis=1)
+    a_theta = np.mean(inv_lam[None, :] * h_j / denom_k, axis=1)
+
+    if k_cols <= n_eff:
+        delta_inv = inv_lam * ((1.0 - c_ratio + c_ratio * theta) ** 2 + (c_ratio * a_theta) ** 2)
+        delta = 1.0 / np.maximum(delta_inv, 1e-300)
+    else:
+        delta_inv_pos = inv_lam * (theta * theta + a_theta * a_theta)
+        delta_pos = 1.0 / np.maximum(delta_inv_pos, 1e-300)
+        delta_null = 1.0 / np.maximum((c_ratio - 1.0) * float(np.mean(inv_lam)), 1e-300)
+        delta = np.concatenate([np.full(k_cols - n_eff, delta_null, dtype=np.float64), delta_pos])
+
+    trace_target = float(np.sum(lam))
+    trace_est = float(np.sum(delta))
+    if trace_est > 0.0 and trace_target > 0.0:
+        delta = delta * (trace_target / trace_est)
+
+    est = (eigvecs * delta[None, :]) @ eigvecs.T
+    return nearest_spd(0.5 * (est + est.T), eps=eps)

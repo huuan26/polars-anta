@@ -149,8 +149,11 @@ def neutralize_panel(
         ``sqrt(market cap)`` or ``sqrt(ADV)``. Every cross-sectional mean becomes the weighted mean
         ``sum(w x) / sum(w)``, so at each ``time_col`` the residual ``e`` satisfies
         ``X' W e = 0`` for the intercept, the groups and ``risk_cols``. Rows whose weight is
-        missing, NaN or not positive are left out of the fit and get a null output. Weights must
-        already be known at ``t`` (lag them to ``t - 1`` yourself). ``None`` keeps equal weights.
+        missing, NaN, infinite or not positive are left out of the fit and get a null output.
+        Weights must already be known at ``t`` (lag them to ``t - 1`` yourself). ``None`` keeps
+        equal weights. With ``standardize=True`` the residual is still scaled by its
+        equal-weight standard deviation at each ``time_col``, as in the unweighted path; a
+        per-date scalar leaves ``X' W e = 0`` intact.
     """
     factors: list[str] = list(factor_cols)
     if not factors:
@@ -175,7 +178,10 @@ def neutralize_panel(
         else pl.lit(True)
     )
     weight_valid = (
-        pl.col(weights_col).cast(pl.Float64).fill_nan(None).gt(0.0).fill_null(False)
+        (
+            pl.col(weights_col).cast(pl.Float64).is_finite()
+            & pl.col(weights_col).cast(pl.Float64).gt(0.0)
+        ).fill_null(False)
         if weights_col is not None
         else pl.lit(True)
     )

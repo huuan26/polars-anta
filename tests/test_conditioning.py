@@ -372,7 +372,7 @@ def test_neutralize_panel_constant_weights_reproduce_equal_weights() -> None:
 
 def test_neutralize_panel_rows_without_a_usable_weight_are_left_out() -> None:
     panel = _wls_panel().with_row_index("i")
-    bad = {0: None, 1: 0.0, 2: -3.0, 3: float("nan")}
+    bad = {0: None, 1: 0.0, 2: -3.0, 3: float("nan"), 4: float("inf")}
     broken = panel.with_columns(
         pl.when(pl.col("i").is_in(list(bad)))
         .then(pl.col("i").replace_strict(bad, default=None, return_dtype=pl.Float64))
@@ -381,8 +381,8 @@ def test_neutralize_panel_rows_without_a_usable_weight_are_left_out() -> None:
     )
     kwargs = dict(risk_cols=["beta", "size"], group_col="sector", weights_col="w")
     out = neutralize_panel(broken, ["f"], **kwargs)
-    assert out.filter(pl.col("i") < 4)["f_neut"].null_count() == 4
-    dropped = neutralize_panel(panel.filter(pl.col("i") >= 4), ["f"], **kwargs)
+    assert out.filter(pl.col("i") < 5)["f_neut"].null_count() == 5
+    dropped = neutralize_panel(panel.filter(pl.col("i") >= 5), ["f"], **kwargs)
     np.testing.assert_allclose(
-        out.filter(pl.col("i") >= 4)["f_neut"].to_numpy(), dropped["f_neut"].to_numpy(), atol=1e-12
+        out.filter(pl.col("i") >= 5)["f_neut"].to_numpy(), dropped["f_neut"].to_numpy(), atol=1e-12
     )

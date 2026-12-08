@@ -10,6 +10,7 @@ from typing import Any, Literal, cast
 import numpy as np
 import polars as pl
 
+from .backtest._helpers import _impact_inputs_valid, _sqrt_impact_kernel, _valid_adv
 from .conditioning import collinearity_summary, neutralize_panel
 from .evaluation import (
     ic_decay,
@@ -21,7 +22,9 @@ from .evaluation import (
 
 __all__ = [
     "AlphaDiagnosticReport",
+    "CapacityReport",
     "analyze_alpha",
+    "estimate_capacity",
     "marginal_alpha_report",
 ]
 
@@ -79,6 +82,65 @@ class AlphaDiagnosticReport:
         return "\n".join(lines)
 
 
+@dataclass(frozen=True)
+class CapacityReport:
+    """Strategy capacity curve under square-root market impact.
+
+    ``breakeven_aum`` is the largest AUM with a non-negative mean net return and
+    ``target_sharpe_aum`` the largest AUM whose net Sharpe reaches ``target_sharpe``. When net
+    returns are exactly proportional to the impact drag, the target can hold on every AUM below a
+    point where the net variance vanishes; ``target_sharpe_aum`` is then that upper bound
+    (supremum) and is not attained itself. Either is ``inf`` when impact never binds and the
+    zero-AUM figure qualifies, and ``None`` when no AUM reaches it.
+    """
+
+    factor_name: str
+    curve: pl.DataFrame
+    tiers: pl.DataFrame
+    breakeven_aum: float | None
+    target_sharpe: float
+    target_sharpe_aum: float | None
+    zero_aum_net_sharpe: float
+    unpriced_turnover_share: float
+
+    def summary(self) -> dict[str, float | None]:
+        """Return flat scalar capacity metrics."""
+        return {
+            "breakeven_aum": self.breakeven_aum,
+            "target_sharpe": self.target_sharpe,
+            "target_sharpe_aum": self.target_sharpe_aum,
+            "zero_aum_net_sharpe": self.zero_aum_net_sharpe,
+            "unpriced_turnover_share": self.unpriced_turnover_share,
+        }
+
+    def report(self) -> str:
+        """Render a concise plain-text capacity summary."""
+
+        def _aum(v: float | None) -> str:
+            return "unreachable" if v is None else f"{v:,.0f}"
+
+        lines = [
+            f"=== Capacity Report: {self.factor_name} ===",
+            (
+                f"Net Sharpe at zero AUM: {self.zero_aum_net_sharpe:+.2f} | "
+                f"Breakeven AUM: {_aum(self.breakeven_aum)}"
+            ),
+            (
+                f"Max AUM at Net Sharpe {self.target_sharpe:.2f} (upper bound): "
+                f"{_aum(self.target_sharpe_aum)} | "
+                f"Unpriced Turnover: {self.unpriced_turnover_share:.1%}"
+            ),
+        ]
+        return "\n".join(lines)
+
+
+def _arr_sharpe(r: np.ndarray, ann: float) -> float:
+    if len(r) < 2:
+        return 0.0
+    sd = float(np.std(r, ddof=1))
+    return float(np.mean(r) / sd * math.sqrt(ann)) if sd > 1e-15 else 0.0
+
+
 def _weights_expr(
     sig_col: str,
     time_col: str,
@@ -106,6 +168,30 @@ def _weights_expr(
     w_long = pl.when(is_top & (n_top > 0.0)).then(0.5 / n_top).otherwise(0.0)
     w_short = pl.when(is_bot & (n_bot > 0.0)).then(-0.5 / n_bot).otherwise(0.0)
     return w_long + w_short
+
+
+def _held_book_exprs(
+    close_col: str, asset_col: str, horizon: int, signal_lag: int
+) -> list[pl.Expr]:
+    """Held weights ``_w`` (horizon-averaged ``_anta_w_raw``, lagged) and bar returns ``_r_bar``."""
+    r1_expr = (
+        pl.col(close_col).cast(pl.Float64).pct_change().over(asset_col).fill_null(0.0).fill_nan(0.0)
+    )
+    w_book = (
+        pl.col("_anta_w_raw")
+        .rolling_mean(window_size=int(horizon), min_samples=1)
+        .shift(int(signal_lag), fill_value=0.0)
+        .over(asset_col)
+    )
+    return [w_book.alias("_w"), r1_expr.alias("_r_bar")]
+
+
+def _turnover_gross_exprs(asset_col: str) -> list[pl.Expr]:
+    """One-way book turnover ``_turn`` and gross contribution ``_gross`` per asset bar."""
+    return [
+        (pl.col("_w") - pl.col("_w").shift(1, fill_value=0.0).over(asset_col)).abs().alias("_turn"),
+        (pl.col("_w") * pl.col("_r_bar")).alias("_gross"),
+    ]
 
 
 def _extract_period_key(df: pl.DataFrame, time_col: str) -> pl.Expr:
@@ -243,22 +329,8 @@ def analyze_alpha(
         _weights_expr("_anta_f", time_col, weight_scheme, quantiles).alias("_anta_w_raw")
     )
     if has_close:
-        r1_expr = (
-            pl.col(close_col)
-            .cast(pl.Float64)
-            .pct_change()
-            .over(asset_col)
-            .fill_null(0.0)
-            .fill_nan(0.0)
-        )
-        w_book = (
-            pl.col("_anta_w_raw")
-            .rolling_mean(window_size=int(horizon), min_samples=1)
-            .shift(int(signal_lag), fill_value=0.0)
-            .over(asset_col)
-        )
         ann_factor = float(annualization)
-        sim = work.with_columns([w_book.alias("_w"), r1_expr.alias("_r_bar")])
+        sim = work.with_columns(_held_book_exprs(close_col, asset_col, horizon, signal_lag))
     else:
         # Pre-aligned forward return panel without raw prices
         sim = work.filter(pl.col(fwd_col).is_not_null()).with_columns(
@@ -266,10 +338,7 @@ def analyze_alpha(
         )
         ann_factor = float(annualization) / float(horizon)
 
-    sim = sim.with_columns(
-        (pl.col("_w") - pl.col("_w").shift(1, fill_value=0.0).over(asset_col)).abs().alias("_turn"),
-        (pl.col("_w") * pl.col("_r_bar")).alias("_gross"),
-    )
+    sim = sim.with_columns(_turnover_gross_exprs(asset_col))
     cost_rate = float(one_way_cost_bps) * 1e-4
     ts_df = (
         sim.group_by(time_col)
@@ -293,12 +362,6 @@ def analyze_alpha(
     tot_turn = float(np.sum(t_arr))
     gross_margin_bps = (1e4 * float(np.sum(g_arr)) / tot_turn) if tot_turn > 1e-15 else 0.0
     net_margin_bps = gross_margin_bps - float(one_way_cost_bps)
-
-    def _arr_sharpe(r: np.ndarray, ann: float) -> float:
-        if len(r) < 2:
-            return 0.0
-        sd = float(np.std(r, ddof=1))
-        return float(np.mean(r) / sd * math.sqrt(ann)) if sd > 1e-15 else 0.0
 
     mdd_val = float(
         active_ts.select(max_drawdown(pl.col("net_return"), is_returns=True)).item() or 0.0
@@ -444,6 +507,302 @@ def analyze_alpha(
         quantiles=q_df,
         sub_universe=sub_df,
         period_breakdown=period_df,
+    )
+
+
+def _target_sharpe_aum(
+    x: np.ndarray, k: np.ndarray, target_sharpe: float, ann: float, s_max: float
+) -> float | None:
+    """Largest AUM whose net Sharpe of ``x - sqrt(AUM) * k`` still reaches ``target_sharpe``.
+
+    With ``s = sqrt(AUM)``, ``{s : Sharpe(s) >= T}`` on ``[0, s_max]`` is where the linear net mean
+    exceeds ``T`` times the convex net standard deviation, so it is an interval and the Sharpe
+    curve is unimodal there. A golden-section search finds its peak, then bisection on the falling
+    side finds the last ``s`` reaching the target. Both evaluate the Sharpe directly with the
+    curve's ``ddof=1`` convention, which stays accurate where the net variance is nearly zero.
+    If the target holds right up to a point where the net variance vanishes (net returns
+    proportional to ``k``), the result is that upper bound. ``None`` means no AUM reaches it.
+    """
+
+    def sharpe_at(s: float) -> float:
+        return _arr_sharpe(x - s * k, ann)
+
+    lo, hi = 0.0, s_max
+    inv_phi = (math.sqrt(5.0) - 1.0) / 2.0
+    for _ in range(200):
+        a, b = hi - inv_phi * (hi - lo), lo + inv_phi * (hi - lo)
+        if sharpe_at(a) >= sharpe_at(b):
+            hi = b
+        else:
+            lo = a
+    probes = [0.0, 0.5 * (lo + hi)]
+    var_k = float(np.var(k, ddof=1))
+    if var_k > 0.0:
+        # The net standard deviation is smallest at cov(x, k) / var(k), where the Sharpe peaks
+        s_min = float(np.cov(x, k, ddof=1)[0, 1]) / var_k
+        candidates = [s_min * (1.0 - 1e-9), s_min, s_min * (1.0 + 1e-9)]
+        # If std(x - s_min * k) falls inside the 1e-15 zero-variance cutoff, probe just outside it
+        var_min = float(np.var(x - s_min * k, ddof=1))
+        if var_min <= 1e-30:
+            ds = math.sqrt(max(1e-30 - var_min, 0.0) / var_k)
+            for mult in (1.0 + 1e-6, 1.1, 2.0):
+                candidates.extend((s_min - ds * mult, s_min + ds * mult))
+        probes.extend(p for p in candidates if 0.0 < p < s_max)
+    peak = max(probes, key=sharpe_at)
+    if sharpe_at(peak) < target_sharpe:
+        return None
+    lo, hi = peak, s_max
+    for _ in range(200):
+        mid = 0.5 * (lo + hi)
+        if not lo < mid < hi:
+            break
+        if sharpe_at(mid) >= target_sharpe:
+            lo = mid
+        else:
+            hi = mid
+    return lo * lo
+
+
+def estimate_capacity(
+    df: pl.DataFrame | pl.LazyFrame,
+    factor_col: str,
+    close_col: str = "close",
+    volume_col: str = "volume",
+    asset_col: str = "ticker",
+    time_col: str = "date",
+    aum_grid: Sequence[float] | None = None,
+    impact_coeff: float = 0.5,
+    one_way_cost_bps: float = 10.0,
+    target_sharpe: float = 1.0,
+    horizon: int = 1,
+    signal_lag: int = 1,
+    quantiles: int = 5,
+    weight_scheme: Literal["dollar_neutral", "long_only", "quantile_spread"] = "dollar_neutral",
+    adv_window: int = 20,
+    vol_window: int = 20,
+    liquidity_bins: int = 3,
+    annualization: float = 252.0,
+) -> CapacityReport:
+    """Estimate strategy capacity under square-root market impact.
+
+    Builds the same causal book as :func:`analyze_alpha` and charges each asset bar
+    ``|dh| * (c_fixed + Y * sigma[t-1] * sqrt(AUM * |dh| / ADV[t-1]))``, where ``sigma`` is the
+    rolling close-to-close return volatility and ``ADV`` the rolling median dollar volume
+    (``close * volume``), both lagged one bar per asset. Because the impact drag scales with
+    ``sqrt(AUM)``, the whole AUM grid is evaluated in closed form from one pass over the panel.
+
+    :param df: Panel DataFrame or LazyFrame with factor, close, and volume columns.
+    :param factor_col: Factor column used to build portfolio weights.
+    :param close_col: Close price column (default ``'close'``).
+    :param volume_col: Share volume column (default ``'volume'``).
+    :param asset_col: Asset identifier column (default ``'ticker'``).
+    :param time_col: Timestamp column (default ``'date'``).
+    :param aum_grid: Non-negative AUM values to evaluate, in the currency of ``close * volume``
+        (default 25 log-spaced points from ``1e4`` to ``1e10``).
+    :param impact_coeff: Square-root impact coefficient ``Y`` (default 0.5).
+    :param one_way_cost_bps: Fixed one-way cost (commission plus half-spread) in bps (default 10).
+    :param target_sharpe: Positive annualized net Sharpe used for ``target_sharpe_aum`` (default 1).
+    :param horizon: Holding horizon in bars, as in :func:`analyze_alpha` (default 1).
+    :param signal_lag: Execution lag in bars (default 1).
+    :param quantiles: Quantile count for ``weight_scheme='quantile_spread'`` (default 5).
+    :param weight_scheme: ``'dollar_neutral'``, ``'long_only'``, or ``'quantile_spread'``.
+    :param adv_window: Rolling window for median dollar volume (default 20).
+    :param vol_window: Rolling window for return volatility, at least 2 (default 20).
+    :param liquidity_bins: Number of cross-sectional lagged ADV tiers (default 3).
+    :param annualization: Bars per year (default 252).
+    :return: :class:`CapacityReport` with ``curve`` (``aum``, ``net_return_ann``, ``net_sharpe``,
+        turnover-weighted ``impact_bps``, ``mean_participation``, ``max_participation``), long-format
+        ``tiers`` (per AUM and liquidity tier: ``n_trades``, ``turnover_share``, ``impact_share``,
+        ``mean_participation``, ``max_participation``; participation uses every trade with a
+        positive lagged ADV), the exact ``breakeven_aum`` (largest AUM with non-negative mean net
+        return) and ``target_sharpe_aum`` (largest AUM with net Sharpe at least
+        ``target_sharpe``), plus ``unpriced_turnover_share`` (turnover on bars without a positive
+        lagged ADV or a finite lagged volatility, which carries no impact charge). When impact
+        never binds, ``breakeven_aum`` is ``inf`` if the zero-AUM net return is non-negative and
+        ``target_sharpe_aum`` is ``inf`` if the zero-AUM net Sharpe meets the target. Either is
+        ``None`` when no AUM reaches it. Rows must be unique per ``(asset_col, time_col)``.
+    """
+    if horizon < 1:
+        raise ValueError("horizon must be a positive integer")
+    if signal_lag < 0:
+        raise ValueError("signal_lag must be non-negative")
+    if quantiles < 2:
+        raise ValueError("quantiles must be at least 2")
+    if not (math.isfinite(one_way_cost_bps) and one_way_cost_bps >= 0.0):
+        raise ValueError("one_way_cost_bps must be a finite non-negative number")
+    if not (math.isfinite(impact_coeff) and impact_coeff >= 0.0):
+        raise ValueError("impact_coeff must be a finite non-negative number")
+    if not (math.isfinite(target_sharpe) and target_sharpe > 0.0):
+        raise ValueError("target_sharpe must be a finite positive number")
+    if adv_window < 1:
+        raise ValueError("adv_window must be a positive integer")
+    if vol_window < 2:
+        raise ValueError("vol_window must be at least 2")
+    if liquidity_bins < 1:
+        raise ValueError("liquidity_bins must be a positive integer")
+    if not (math.isfinite(annualization) and annualization > 0.0):
+        raise ValueError("annualization must be a finite positive number")
+    if weight_scheme not in ("dollar_neutral", "long_only", "quantile_spread"):
+        raise ValueError(
+            "weight_scheme must be 'dollar_neutral', 'long_only', or 'quantile_spread'"
+        )
+    grid = np.sort(
+        np.asarray(np.logspace(4.0, 10.0, 25) if aum_grid is None else aum_grid, dtype=np.float64)
+    )
+    if grid.size == 0 or not bool(np.all(np.isfinite(grid) & (grid >= 0.0))):
+        raise ValueError("aum_grid must be a non-empty sequence of finite non-negative values")
+
+    eager = (df.collect() if isinstance(df, pl.LazyFrame) else df).sort([asset_col, time_col])
+    for col in (close_col, volume_col):
+        if col not in eager.columns:
+            raise ValueError(f"column '{col}' is required by estimate_capacity")
+    if eager.height == 0:
+        raise ValueError("df must contain at least one row")
+    if eager.select(pl.struct([asset_col, time_col]).is_duplicated().any()).item():
+        raise ValueError(f"rows must be unique per ({asset_col!r}, {time_col!r}); found duplicates")
+
+    close = pl.col(close_col).cast(pl.Float64)
+    adv_lag = (
+        (close * pl.col(volume_col).cast(pl.Float64))
+        .rolling_median(window_size=int(adv_window), min_samples=1)
+        .shift(1)
+        .over(asset_col)
+    )
+    vol_lag = (
+        close.pct_change().rolling_std(window_size=int(vol_window), min_samples=2).shift(1)
+    ).over(asset_col)
+    sim = (
+        eager.with_columns(
+            pl.col(factor_col).cast(pl.Float64).fill_nan(None).alias("_anta_f"),
+            adv_lag.alias("_anta_adv"),
+            vol_lag.alias("_anta_vol"),
+        )
+        .with_columns(
+            _weights_expr("_anta_f", time_col, weight_scheme, quantiles).alias("_anta_w_raw")
+        )
+        .with_columns(_held_book_exprs(close_col, asset_col, horizon, signal_lag))
+        .with_columns(_turnover_gross_exprs(asset_col))
+        .with_columns(
+            _valid_adv(pl.col("_anta_adv")).alias("_adv_ok"),
+            _impact_inputs_valid(pl.col("_anta_vol"), pl.col("_anta_adv")).alias("_ok"),
+            _sqrt_impact_kernel(pl.col("_turn"), pl.col("_anta_vol"), pl.col("_anta_adv")).alias(
+                "_k"
+            ),
+        )
+    )
+
+    ts_df = (
+        sim.group_by(time_col)
+        .agg(
+            pl.col("_turn").sum().alias("turnover"),
+            pl.col("_gross").sum().alias("gross_return"),
+            pl.col("_k").sum().alias("kernel"),
+        )
+        .sort(time_col)
+    )
+    # Trim leading zero-position warm-up rows before first trade, as in analyze_alpha
+    active_ts = ts_df.filter(pl.col("turnover").cum_sum() > 0.0)
+    if active_ts.height == 0:
+        active_ts = ts_df
+
+    ann = float(annualization)
+    turn_t = active_ts["turnover"].to_numpy()
+    x = active_ts["gross_return"].to_numpy() - turn_t * float(one_way_cost_bps) * 1e-4
+    k = float(impact_coeff) * active_ts["kernel"].to_numpy()
+    s_grid = np.sqrt(grid)
+    net = x[:, None] - k[:, None] * s_grid[None, :]
+
+    m, mk = float(np.mean(x)), float(np.mean(k))
+    zero_aum_sharpe = _arr_sharpe(x, ann)
+    breakeven: float | None
+    target_aum: float | None
+    if mk <= 0.0:
+        breakeven = math.inf if m >= 0.0 else None
+        target_aum = math.inf if zero_aum_sharpe >= target_sharpe else None
+    else:
+        breakeven = (m / mk) ** 2 if m >= 0.0 else None
+        target_aum = (
+            _target_sharpe_aum(x, k, float(target_sharpe), ann, m / mk)
+            if m > 0.0 and x.size > 1
+            else None
+        )
+
+    tot_turn = float(np.sum(turn_t))
+    impact_per_turn = float(np.sum(k)) / tot_turn if tot_turn > 0.0 else 0.0
+    liquid = sim.filter(pl.col("_adv_ok")).with_columns(
+        (pl.col("_turn") / pl.col("_anta_adv")).alias("_q")
+    )
+    traded_q = liquid.filter(pl.col("_turn") > 0.0)["_q"]
+    q_mean = float(cast(float, traded_q.mean() or 0.0))
+    q_max = float(cast(float, traded_q.max() or 0.0))
+    curve = pl.DataFrame(
+        {
+            "aum": grid,
+            "net_return_ann": net.mean(axis=0) * ann,
+            "net_sharpe": np.array([_arr_sharpe(col, ann) for col in net.T], dtype=np.float64),
+            "impact_bps": 1e4 * impact_per_turn * s_grid,
+            "mean_participation": grid * q_mean,
+            "max_participation": grid * q_max,
+        }
+    )
+
+    priced_turn = float(cast(float, sim.filter(pl.col("_ok"))["_turn"].sum() or 0.0))
+    unpriced_share = 1.0 - priced_turn / tot_turn if tot_turn > 0.0 else 0.0
+    tot_k = float(cast(float, sim["_k"].sum() or 0.0))
+    k_share = pl.col("_k").sum() / tot_k if impact_coeff > 0.0 and tot_k > 0.0 else pl.lit(0.0)
+    bins = int(liquidity_bins)
+    pct_adv = (pl.col("_anta_adv").rank(method="ordinal").over(time_col) - 1.0) / pl.len().over(
+        time_col
+    )
+    bucket = (pct_adv * float(bins)).floor().clip(0.0, float(bins - 1)).cast(pl.Int32) + 1
+    if bins == 1:
+        label = pl.lit("All")
+    else:
+        label = (
+            pl.when(pl.col("bucket") == 1)
+            .then(pl.lit("Illiquid/Small"))
+            .when(pl.col("bucket") == bins)
+            .then(pl.lit("Liquid/Large"))
+            .otherwise(pl.lit("Tier-") + pl.col("bucket").cast(pl.String))
+        )
+    is_trade = pl.col("_turn") > 0.0
+    tiers = (
+        liquid.with_columns(bucket.alias("bucket"))
+        .group_by("bucket")
+        .agg(
+            is_trade.sum().cast(pl.Int64).alias("n_trades"),
+            (pl.col("_turn").sum() / (tot_turn if tot_turn > 0.0 else 1.0)).alias("turnover_share"),
+            k_share.alias("_k_share"),
+            pl.col("_q").filter(is_trade).mean().fill_null(0.0).alias("_q_mean"),
+            pl.col("_q").filter(is_trade).max().fill_null(0.0).alias("_q_max"),
+        )
+        .with_columns(label.alias("label"))
+        .join(pl.DataFrame({"aum": grid}), how="cross")
+        .select(
+            "aum",
+            "bucket",
+            "label",
+            "n_trades",
+            "turnover_share",
+            pl.when(pl.col("aum") > 0.0)
+            .then(pl.col("_k_share"))
+            .otherwise(0.0)
+            .alias("impact_share"),
+            (pl.col("aum") * pl.col("_q_mean")).alias("mean_participation"),
+            (pl.col("aum") * pl.col("_q_max")).alias("max_participation"),
+        )
+        .sort(["aum", "bucket"])
+    )
+
+    return CapacityReport(
+        factor_name=factor_col,
+        curve=curve,
+        tiers=tiers,
+        breakeven_aum=breakeven,
+        target_sharpe=float(target_sharpe),
+        target_sharpe_aum=target_aum,
+        zero_aum_net_sharpe=zero_aum_sharpe,
+        unpriced_turnover_share=float(unpriced_share),
     )
 
 

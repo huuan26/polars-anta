@@ -58,6 +58,7 @@ _FRAME_PASSTHROUGHS: tuple[tuple[Callable[..., Any], str | None], ...] = (
     (conditioning.orthogonalize_panel, None),
     (conditioning.collinearity_summary, None),
     (diagnostics.analyze_alpha, None),
+    (diagnostics.estimate_capacity, None),
     (diagnostics.marginal_alpha_report, None),
     (allocation.combine_alphas_walkforward, None),
     (backtest.vectorized_backtest, "backtest"),

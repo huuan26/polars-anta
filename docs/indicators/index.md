@@ -22,7 +22,7 @@
 ```text
 polars_anta/
 ├── conditioning.py # Rank-Gaussianize, FWL group+risk neutralize, batched 3D Lowdin SVD & VIF
-├── diagnostics.py  # Alphalens-grade analyze_alpha tearsheet (margin bps, ADV tiers) & marginal_alpha_report
+├── diagnostics.py  # Alphalens-grade analyze_alpha tearsheet (margin bps, ADV tiers), estimate_capacity & marginal_alpha_report
 ├── covariance.py   # Loop-free BLAS Ledoit-Wolf shrinkage, Marchenko-Pastur RMT denoiser & SPD projection
 ├── allocation.py   # Joint box-simplex + L1 proximal FISTA solver & causal embargo walk-forward allocator
 ├── trend/          # Moving averages, adaptive filters, Heikin-Ashi & structural pivots (_moving_averages, _channels, _overlays)

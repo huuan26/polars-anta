@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import math
+from typing import Any
+
 import polars as pl
 import pytest
 
@@ -443,3 +446,453 @@ def test_backtest_raw_multi_asset_warning_calendar_reg_and_intrabar_excursions()
     assert trades_c2c["mae"][0] == pytest.approx(0.0)
     assert trades_hl["mae"][0] == pytest.approx(-0.06)
     assert trades_hl["mfe"][0] == pytest.approx(0.08)
+
+
+def _impact_frame() -> pl.DataFrame:
+    return pl.DataFrame(
+        {
+            "close": [100.0, 101.0, 102.0, 103.0, 104.0],
+            "signal": [1.0, 0.5, 0.5, -0.5, -0.5],
+            "adv": [2e6, 4e6, 1e6, 1e6, 8e6],
+            "sigma": [0.02, 0.01, 0.03, 0.04, 0.05],
+        }
+    )
+
+
+def test_square_root_impact_matches_hand_computed_costs() -> None:
+    """Impact = Y * sigma[t-1] * |dh| * sqrt(AUM * |dh| / ADV[t-1]) on top of linear costs."""
+    res = vectorized_backtest(
+        _impact_frame(),
+        signal="signal",
+        fee_rate=0.001,
+        impact_coeff=0.5,
+        adv_col="adv",
+        vol_col="sigma",
+        aum=2e6,
+    )
+    bt = res.data
+    # positions [0, 1, 0.5, 0.5, -0.5] -> turnover [0, 1, 0.5, 0, 1]
+    assert bt["turnover"].to_list() == [0.0, 1.0, 0.5, 0.0, 1.0]
+    expected_impact = [
+        0.0,
+        0.5 * 0.02 * 1.0 * math.sqrt(2e6 * 1.0 / 2e6),
+        0.5 * 0.01 * 0.5 * math.sqrt(2e6 * 0.5 / 4e6),
+        0.0,
+        0.5 * 0.04 * 1.0 * math.sqrt(2e6 * 1.0 / 1e6),
+    ]
+    assert bt["impact_cost"].to_list() == pytest.approx(expected_impact, rel=1e-12, abs=0.0)
+    expected_cost = [
+        i + t * 0.001 for i, t in zip(expected_impact, bt["turnover"].to_list(), strict=True)
+    ]
+    assert bt["cost"].to_list() == pytest.approx(expected_cost, rel=1e-12, abs=0.0)
+    assert bt["net_return"].to_list() == pytest.approx(
+        [g - c for g, c in zip(bt["gross_return"].to_list(), expected_cost, strict=True)],
+        rel=1e-12,
+        abs=0.0,
+    )
+    assert res["total_cost"] == pytest.approx(sum(expected_cost), rel=1e-12)
+    assert "_anta_adv_lag" not in bt.columns
+    assert "_anta_vol_lag" not in bt.columns
+
+    # Shocking ADV and volatility on the trade bar itself must not move that bar's cost.
+    shocked = _impact_frame().with_columns(
+        pl.when(pl.int_range(pl.len()) == 1).then(1.0).otherwise(pl.col("adv")).alias("adv"),
+        pl.when(pl.int_range(pl.len()) == 1).then(9.0).otherwise(pl.col("sigma")).alias("sigma"),
+    )
+    res_shocked = vectorized_backtest(
+        shocked, signal="signal", impact_coeff=0.5, adv_col="adv", vol_col="sigma", aum=2e6
+    )
+    assert res_shocked.data["impact_cost"][1] == pytest.approx(expected_impact[1], rel=1e-12)
+    assert res_shocked.data["impact_cost"][2] != pytest.approx(expected_impact[2])
+
+
+def test_zero_impact_coeff_is_identical_to_linear_cost_backtest() -> None:
+    from polars.testing import assert_frame_equal
+
+    df = _impact_frame()
+    base = vectorized_backtest(df, signal="signal", fee_rate=0.0005, slippage_rate=0.0002)
+    zero = vectorized_backtest(
+        df,
+        signal="signal",
+        fee_rate=0.0005,
+        slippage_rate=0.0002,
+        impact_coeff=0.0,
+        adv_col="adv",
+        vol_col="sigma",
+        aum=1e9,
+    )
+    assert_frame_equal(base.data, zero.data)
+    assert base.summary == zero.summary
+    assert "impact_cost" not in zero.data.columns
+
+
+def test_square_root_impact_guards_invalid_adv_and_volatility() -> None:
+    aum = 4e6
+    df = pl.DataFrame(
+        {
+            "close": [100.0, 101.0, 100.0, 101.0, 100.0, 101.0],
+            "signal": [1.0, -1.0, 1.0, -1.0, 1.0, -1.0],
+            "adv_bad": [0.0, -5.0, float("nan"), None, 1e6, 1e6],
+            "adv_ok": [1e6] * 6,
+            "vol_ok": [0.02] * 6,
+            "vol_bad": [0.02, -0.01, float("nan"), None, 0.0, 0.02],
+        }
+    )
+    # turnover [0, 1, 2, 2, 2, 2]
+    bad_adv = vectorized_backtest(
+        df, signal="signal", impact_coeff=0.5, adv_col="adv_bad", vol_col="vol_ok", aum=aum
+    ).data["impact_cost"]
+    assert bad_adv.to_list() == pytest.approx(
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.5 * 0.02 * 2.0 * math.sqrt(aum * 2.0 / 1e6)], rel=1e-12
+    )
+    bad_vol = vectorized_backtest(
+        df, signal="signal", impact_coeff=0.5, adv_col="adv_ok", vol_col="vol_bad", aum=aum
+    ).data["impact_cost"]
+    assert bad_vol.to_list() == pytest.approx(
+        [0.0, 0.5 * 0.02 * 1.0 * math.sqrt(aum / 1e6), 0.0, 0.0, 0.0, 0.0], rel=1e-12
+    )
+    assert bad_adv.is_finite().all()
+    assert bad_vol.is_finite().all()
+
+
+def test_square_root_impact_panel_lags_within_asset_and_aggregates() -> None:
+    panel = pl.DataFrame(
+        {
+            "date": ["2026-01-01", "2026-01-02", "2026-01-03"] * 2,
+            "ticker": ["A"] * 3 + ["B"] * 3,
+            "close": [10.0, 11.0, 12.0, 20.0, 19.0, 21.0],
+            "w": [0.5, 0.25, 0.5, -0.5, -0.25, 0.5],
+            "adv": [1e6, 2e6, 3e6, 4e6, 5e6, 6e6],
+            "sigma": [0.01, 0.02, 0.03, 0.04, 0.05, 0.06],
+        }
+    )
+    kwargs = {
+        "signal": "w",
+        "group_by": "ticker",
+        "time_col": "date",
+        "signal_lag": 0,
+        "impact_coeff": 0.5,
+        "adv_col": "adv",
+        "vol_col": "sigma",
+        "aum": 1e6,
+    }
+    per_asset = vectorized_backtest(panel, aggregate_portfolio=False, **kwargs).data
+    a = per_asset.filter(pl.col("ticker") == "A")
+    b = per_asset.filter(pl.col("ticker") == "B")
+    # First bar of each asset has no lagged ADV, so B never inherits A's last row.
+    assert a["impact_cost"].to_list() == pytest.approx(
+        [0.0, 0.5 * 0.01 * 0.25 * math.sqrt(0.25), 0.5 * 0.02 * 0.25 * math.sqrt(0.25 / 2.0)],
+        rel=1e-12,
+    )
+    assert b["impact_cost"].to_list() == pytest.approx(
+        [0.0, 0.5 * 0.04 * 0.25 * math.sqrt(0.25 / 4.0), 0.5 * 0.05 * 0.75 * math.sqrt(0.75 / 5.0)],
+        rel=1e-12,
+    )
+
+    agg = vectorized_backtest(panel, aggregate_portfolio=True, **kwargs).data
+    by_date = per_asset.group_by("date").agg(pl.col("impact_cost").sum()).sort("date")
+    assert agg["impact_cost"].to_list() == pytest.approx(by_date["impact_cost"].to_list())
+    assert (agg["cost"] >= agg["impact_cost"]).all()
+
+
+def test_square_root_impact_carries_liquidity_through_halted_bars() -> None:
+    sparse = pl.DataFrame(
+        {
+            "date": ["2026-01-01", "2026-01-02", "2026-01-03", "2026-01-04"]
+            + ["2026-01-01", "2026-01-02", "2026-01-04"],
+            "ticker": ["A"] * 4 + ["B"] * 3,
+            "close": [100.0, 101.0, 102.0, 103.0, 50.0, 51.0, 52.0],
+            "sig": [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 1.0],
+            "adv": [1e6, 1e6, 1e6, 1e6, 1e6, 4e6, 9e6],
+            "sigma": [0.02] * 7,
+        }
+    )
+    res = vectorized_backtest(
+        sparse,
+        signal="sig",
+        group_by="ticker",
+        time_col="date",
+        aggregate_portfolio=False,
+        signal_lag=0,
+        regularize_calendar=True,
+        impact_coeff=0.5,
+        adv_col="adv",
+        vol_col="sigma",
+        aum=1e6,
+    )
+    b_rows = res.data.filter(pl.col("ticker") == "B").sort("date")
+    # B is halted on 2026-01-03, so the 2026-01-04 trade is priced off the 2026-01-02 ADV.
+    assert b_rows["turnover"].to_list() == pytest.approx([0.5, 0.0, 0.0, 0.5])
+    assert b_rows["impact_cost"][3] == pytest.approx(
+        0.5 * 0.02 * 0.5 * math.sqrt(1e6 * 0.5 / 4e6), rel=1e-12
+    )
+
+
+def test_square_root_impact_sharpe_decays_with_aum_in_closed_form() -> None:
+    n = 60
+    df = pl.DataFrame(
+        {
+            "close": [100.0 * (1.0 + 0.001 * i) + (0.5 if i % 2 else -0.5) for i in range(n)],
+            "signal": [-1.0 if i % 2 else 1.0 for i in range(n)],
+            "adv": [5e6] * n,
+            "sigma": [0.01] * n,
+        }
+    )
+    base = vectorized_backtest(df, signal="signal", signal_lag=1, compound=False)
+    sharpes = []
+    for aum in (1e4, 1e5, 1e6, 1e7):
+        res = vectorized_backtest(
+            df,
+            signal="signal",
+            signal_lag=1,
+            compound=False,
+            impact_coeff=0.3,
+            adv_col="adv",
+            vol_col="sigma",
+            aum=aum,
+        )
+        # Every bar after the first two flips the sign, so turnover is 2 and drag is constant.
+        drag = 0.3 * 0.01 * 2.0 * math.sqrt(aum * 2.0 / 5e6)
+        assert res.data["impact_cost"][2:].to_list() == pytest.approx([drag] * (n - 2), rel=1e-12)
+        assert res["total_cost"] == pytest.approx(res.data["impact_cost"].sum(), rel=1e-12)
+        mean_gap = base.data["net_return"].mean() - res.data["net_return"].mean()
+        assert mean_gap == pytest.approx(res.data["impact_cost"].sum() / n, rel=1e-9)
+        sharpes.append(res["sharpe_ratio"])
+    assert all(x > y for x, y in zip(sharpes, sharpes[1:], strict=False))
+    assert base["sharpe_ratio"] > sharpes[0]
+
+
+def test_square_root_impact_lazy_and_namespace_parity() -> None:
+    from polars.testing import assert_frame_equal
+
+    df = _impact_frame()
+    kwargs = {
+        "signal": "signal",
+        "fee_rate": 0.0005,
+        "impact_coeff": 0.7,
+        "adv_col": "adv",
+        "vol_col": "sigma",
+        "aum": 3e6,
+    }
+    eager = vectorized_backtest(df, **kwargs)
+    lazy = vectorized_backtest(df.lazy(), **kwargs)
+    ns_df = df.anta.backtest(**kwargs)
+    ns_lf = df.lazy().ta.backtest(**kwargs)
+    for other in (lazy, ns_df, ns_lf):
+        assert_frame_equal(eager.data, other.data)
+        assert eager.summary == other.summary
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"impact_coeff": -0.1}, "impact_coeff must be a finite non-negative"),
+        ({"impact_coeff": float("nan")}, "impact_coeff must be a finite non-negative"),
+        ({"impact_coeff": float("inf")}, "impact_coeff must be a finite non-negative"),
+        ({"impact_coeff": 0.5, "vol_col": "sigma", "aum": 1e6}, "requires adv_col"),
+        ({"impact_coeff": 0.5, "adv_col": "adv", "aum": 1e6}, "requires adv_col"),
+        ({"impact_coeff": 0.5, "adv_col": "adv", "vol_col": "sigma"}, "requires adv_col"),
+        ({"impact_coeff": 0.5, "adv_col": "adv", "vol_col": "sigma", "aum": 0.0}, "aum"),
+        ({"impact_coeff": 0.5, "adv_col": "adv", "vol_col": "sigma", "aum": -1.0}, "aum"),
+        ({"aum": float("nan")}, "aum"),
+        ({"aum": float("inf")}, "aum"),
+        ({"annualization": float("nan")}, "annualization"),
+        ({"annualization": float("inf")}, "annualization"),
+    ],
+)
+def test_square_root_impact_validation_guards(kwargs: dict[str, Any], match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        vectorized_backtest(_impact_frame(), signal="signal", **kwargs)
+
+
+def _impact_panel() -> pl.DataFrame:
+    return pl.DataFrame(
+        {
+            "date": ["2026-01-01", "2026-01-02", "2026-01-03"] * 2,
+            "ticker": ["A"] * 3 + ["B"] * 3,
+            "close": [10.0, 11.0, 12.0, 20.0, 19.0, 21.0],
+            "w": [0.5, 0.25, 0.5, -0.5, -0.25, 0.5],
+            "adv": [1e6, 2e6, 3e6, 4e6, 5e6, 6e6],
+            "sigma": [0.01, 0.02, 0.03, 0.04, 0.05, 0.06],
+        }
+    )
+
+
+def test_square_root_impact_uses_time_order_and_keeps_input_row_order() -> None:
+    from polars.testing import assert_frame_equal
+
+    kwargs: dict[str, Any] = {
+        "signal": "w",
+        "group_by": "ticker",
+        "time_col": "date",
+        "aggregate_portfolio": False,
+        "impact_coeff": 0.5,
+        "adv_col": "adv",
+        "vol_col": "sigma",
+        "aum": 1e6,
+    }
+    panel = _impact_panel()
+    base = vectorized_backtest(panel, **kwargs).data
+    for scrambled in (panel.reverse(), panel.sample(fraction=1.0, shuffle=True, seed=3)):
+        res = vectorized_backtest(scrambled, **kwargs).data
+        assert res.select("ticker", "date").equals(scrambled.select("ticker", "date"))
+        assert_frame_equal(res.sort("ticker", "date"), base)
+
+    single = panel.filter(pl.col("ticker") == "A")
+    one_kwargs = {**kwargs, "group_by": None}
+    fwd = vectorized_backtest(single, **one_kwargs).data
+    rev = vectorized_backtest(single.reverse(), **one_kwargs).data
+    assert_frame_equal(rev.reverse(), fwd)
+    # Lagged positions [0, 0.5, 0.25], so the 0.5 trade on the second bar uses the first bar's inputs.
+    assert fwd["impact_cost"][1] == pytest.approx(0.5 * 0.01 * 0.5 * math.sqrt(0.5), rel=1e-12)
+
+
+def test_square_root_impact_rejects_duplicate_keys() -> None:
+    panel = _impact_panel()
+    dup = pl.concat([panel, panel.head(1)])
+    kwargs: dict[str, Any] = {
+        "signal": "w",
+        "time_col": "date",
+        "impact_coeff": 0.5,
+        "adv_col": "adv",
+        "vol_col": "sigma",
+        "aum": 1e6,
+    }
+    for regularize in (False, True):
+        with pytest.raises(ValueError, match="unique"):
+            vectorized_backtest(dup, group_by="ticker", regularize_calendar=regularize, **kwargs)
+    with pytest.raises(ValueError, match="unique"):
+        vectorized_backtest(dup.lazy(), group_by="ticker", **kwargs)
+    with pytest.raises(ValueError, match="unique"):
+        vectorized_backtest(dup.filter(pl.col("ticker") == "A"), **kwargs)
+
+
+def test_square_root_impact_halt_keeps_missing_liquidity_missing() -> None:
+    sparse = pl.DataFrame(
+        {
+            "date": ["2026-01-01", "2026-01-02", "2026-01-03", "2026-01-04"]
+            + ["2026-01-01", "2026-01-02", "2026-01-04"],
+            "ticker": ["A"] * 4 + ["B"] * 3,
+            "close": [100.0, 101.0, 102.0, 103.0, 50.0, 51.0, 52.0],
+            "sig": [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 1.0],
+            "adv": [1e6, 1e6, 1e6, 1e6, 1e6, None, 9e6],
+            "sigma": [0.02] * 7,
+        }
+    )
+    res = vectorized_backtest(
+        sparse,
+        signal="sig",
+        group_by="ticker",
+        time_col="date",
+        aggregate_portfolio=False,
+        signal_lag=0,
+        regularize_calendar=True,
+        impact_coeff=0.5,
+        adv_col="adv",
+        vol_col="sigma",
+        aum=1e6,
+    )
+    b_rows = res.data.filter(pl.col("ticker") == "B").sort("date")
+    # The last real bar before the halt has no ADV, so the reopening trade is unpriced.
+    assert b_rows["turnover"][3] == pytest.approx(0.5)
+    assert b_rows["impact_cost"][3] == 0.0
+
+
+def test_regularized_halt_holds_vol_targeted_position() -> None:
+    dates = [f"2026-01-{d:02d}" for d in range(1, 13)]
+    halted = {"2026-01-07", "2026-01-08", "2026-01-09"}
+    a_close = [100.0, 103.0, 99.0, 104.0, 98.0, 105.0, 97.0, 106.0, 96.0, 107.0, 95.0, 108.0]
+    b_close = [50.0, 51.0, 49.5, 52.0, 48.0, 53.0, 47.0, 54.0, 46.0, 55.0, 45.0, 56.0]
+    rows = [("A", d, c) for d, c in zip(dates, a_close, strict=True)] + [
+        ("B", d, c) for d, c in zip(dates, b_close, strict=True) if d not in halted
+    ]
+    sparse = pl.DataFrame(rows, schema=["ticker", "date", "close"], orient="row").with_columns(
+        pl.lit(0.5).alias("sig"), pl.lit(1e6).alias("adv"), pl.lit(0.02).alias("sigma")
+    )
+    res = vectorized_backtest(
+        sparse,
+        signal="sig",
+        group_by="ticker",
+        time_col="date",
+        aggregate_portfolio=False,
+        regularize_calendar=True,
+        vol_target=0.1,
+        vol_lookback=3,
+        impact_coeff=0.5,
+        adv_col="adv",
+        vol_col="sigma",
+        aum=1e6,
+    ).data
+    b_rows = res.filter(pl.col("ticker") == "B").sort("date")
+    on_halt = b_rows.filter(pl.col("date").is_in(sorted(halted)))
+    assert on_halt["turnover"].to_list() == [0.0, 0.0, 0.0]
+    assert on_halt["impact_cost"].to_list() == [0.0, 0.0, 0.0]
+    last_real = b_rows.filter(pl.col("date") == "2026-01-06")["position"][0]
+    assert on_halt["position"].to_list() == pytest.approx([last_real] * 3)
+    # Vol targeting is active, so the held size differs from the raw 0.5 signal.
+    assert last_real != pytest.approx(0.5)
+
+
+def test_reversed_input_summary_and_trades_follow_time_order() -> None:
+    df = pl.DataFrame(
+        {"date": ["d1", "d2", "d3"], "close": [100.0, 110.0, 121.0], "sig": [1.0, 1.0, 0.0]}
+    )
+    fwd = vectorized_backtest(df, signal="sig", time_col="date")
+    rev = vectorized_backtest(df.reverse(), signal="sig", time_col="date")
+    assert fwd["final_equity"] == pytest.approx(1.21)
+    assert rev.summary == fwd.summary
+    assert rev.data["date"].to_list() == ["d3", "d2", "d1"]
+    fwd_trades, rev_trades = fwd.trades(), rev.trades()
+    assert fwd_trades.select("entry_time", "exit_time").rows() == [("d2", "d3")]
+    assert rev_trades.select("entry_time", "exit_time").rows() == [("d2", "d3")]
+    # Ledger indices point at rows of .data, which keeps the input order.
+    assert rev_trades.select("entry_index", "exit_index").rows() == [(1, 0)]
+    assert rev.data["date"][1] == "d2"
+
+    panel = _impact_panel()
+    kwargs: dict[str, Any] = {"signal": "w", "group_by": "ticker", "time_col": "date"}
+    base = vectorized_backtest(panel, aggregate_portfolio=False, **kwargs)
+    flipped = vectorized_backtest(panel.reverse(), aggregate_portfolio=False, **kwargs)
+    assert flipped["n_round_trips"] == base["n_round_trips"]
+    assert (
+        flipped.trades()
+        .sort("entry_time", "exit_time")
+        .select("side", "entry_time", "exit_time")
+        .rows()
+        == base.trades()
+        .sort("entry_time", "exit_time")
+        .select("side", "entry_time", "exit_time")
+        .rows()
+    )
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_regularized_halt_does_not_move_no_trade_buffer_state(lazy: bool) -> None:
+    dates = [f"2026-01-{d:02d}" for d in range(1, 13)]
+    halted = {"2026-01-08", "2026-01-09"}
+    a_close = [99.7361, 101.0218, 101.234, 100.1552, 100.8822, 103.5478]
+    a_close += [105.5278, 104.053, 101.4526, 100.1958, 100.2786, 95.7224]
+    b_close = [49.7817, 48.5565, 47.8506, 47.3326, 47.0341, 47.4229]
+    b_close += [48.4221, 48.2977, 49.6359, 48.9799, 49.3255, 50.2248]
+    rows = [("A", d, c) for d, c in zip(dates, a_close, strict=True)] + [
+        ("B", d, c) for d, c in zip(dates, b_close, strict=True) if d not in halted
+    ]
+    sparse = pl.DataFrame(rows, schema=["ticker", "date", "close"], orient="row").with_columns(
+        pl.lit(0.5).alias("sig")
+    )
+    res = vectorized_backtest(
+        sparse.lazy() if lazy else sparse,
+        signal="sig",
+        group_by="ticker",
+        time_col="date",
+        aggregate_portfolio=False,
+        regularize_calendar=True,
+        vol_target=0.3,
+        vol_lookback=4,
+        no_trade_buffer=0.05,
+    ).data
+    b_rows = res.filter(pl.col("ticker") == "B").sort("date")
+    held = b_rows["position"][6]
+    # The reopening target is within the buffer of the held position, so nothing trades.
+    assert b_rows["position"][7:10].to_list() == [held] * 3
+    assert b_rows["turnover"][7:10].to_list() == [0.0, 0.0, 0.0]

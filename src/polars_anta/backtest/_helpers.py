@@ -161,6 +161,33 @@ def _prepare_signal_and_calendar(
     )
 
 
+def _sqrt_impact_kernel(turnover: pl.Expr, volatility: pl.Expr, adv: pl.Expr) -> pl.Expr:
+    """Return ``sigma * |dh| ** 1.5 / sqrt(ADV)``, the AUM-free part of square-root impact.
+
+    Multiplying by ``impact_coeff * sqrt(aum)`` gives the return drag
+    ``|dh| * Y * sigma * sqrt(aum * |dh| / ADV)``. Rows whose ADV is missing, non-finite, or
+    non-positive, or whose volatility is missing, non-finite, or negative, carry no impact.
+    """
+    turn = turnover.abs()
+    return (
+        pl.when(_impact_inputs_valid(volatility, adv))
+        .then(volatility.cast(pl.Float64) * turn * (turn / adv.cast(pl.Float64)).sqrt())
+        .otherwise(0.0)
+    )
+
+
+def _valid_adv(adv: pl.Expr) -> pl.Expr:
+    """True where ADV is finite and positive."""
+    liq = adv.cast(pl.Float64).fill_nan(None)
+    return (liq.is_finite() & (liq > 0.0)).fill_null(False)
+
+
+def _impact_inputs_valid(volatility: pl.Expr, adv: pl.Expr) -> pl.Expr:
+    """True where volatility is finite and non-negative and ADV is finite and positive."""
+    vol = volatility.cast(pl.Float64).fill_nan(None)
+    return (vol.is_finite() & (vol >= 0.0)).fill_null(False) & _valid_adv(adv)
+
+
 def _resolve_exec_price_expr(
     execution_price: Literal["close", "open", "twap", "vwap"],
     open_col: str,

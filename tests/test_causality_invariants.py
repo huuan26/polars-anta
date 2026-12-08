@@ -44,6 +44,7 @@ FORWARD_LOOKING_ALLOWLIST: dict[str, str] = {
     "quantile_analysis": "evaluation against realized forward returns",
     "long_short_returns": "evaluation against realized forward returns",
     "analyze_alpha": "evaluation against realized forward returns",
+    "estimate_capacity": "evaluation: net Sharpe of the analyze_alpha book over the whole period",
     "marginal_alpha_report": "evaluation against realized forward returns",
     "falsify_factors": "evaluation against realized forward returns",
     "parameter_sweep": "in-sample comparison of whole-period backtests",
@@ -113,6 +114,7 @@ NOT_TIME_INDEXED: dict[str, str] = {
         "adjust_pvalues",
         "empirical_bayes_shrinkage",
         "AlphaDiagnosticReport",
+        "CapacityReport",
         "OptimizationResult",
         "WalkForwardAllocationResult",
         "BacktestResult",
@@ -351,7 +353,7 @@ BAR_CASES: dict[str, tuple[Callable[[pl.DataFrame], pl.DataFrame], list[str]]] =
 
 # Volume and dollar bars assign a row to bar floor(cumulative / threshold), so the row that
 # crosses the threshold opens the next bar: each bar is closed by a later row but stamped with
-# its own last row. Reported to the maintainer; strict, so the fix flips these to failures.
+# its own last row (issue #80). Strict, so the fix flips these to failures.
 BAR_LOOK_AHEAD = pytest.mark.xfail(
     strict=True, reason="bar is closed by the following row (one-bar look-ahead in the stamp)"
 )

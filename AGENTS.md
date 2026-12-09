@@ -58,6 +58,10 @@ Every agent generating or modifying code in this repository **MUST** adhere to t
 - In `vectorized_backtest()` or `df.anta.backtest()`, signals must default to execution lag `signal_lag=1` (shifting by 1 bar over `group_by`) to ensure no look-ahead bias.
 - State transitions (Long/Flat/Short) must be handled via `signals_to_positions` using pure Polars forward filling.
 
+### 7. Prefix-Invariance Audit
+- `tests/test_causality_invariants.py` checks every name in `__all__`: output at or before a cut date must not change when later rows are shocked or removed.
+- A new public function is audited automatically if it returns a `pl.Expr`; otherwise add an explicit case, or list it in `FORWARD_LOOKING_ALLOWLIST`, `FULL_SAMPLE_STATISTICS` or `NOT_TIME_INDEXED` with the reason. A name in neither place fails CI.
+
 ---
 
 ## 🛡️ Governance & PR Review Authority

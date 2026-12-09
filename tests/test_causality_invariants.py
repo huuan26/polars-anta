@@ -97,6 +97,7 @@ FULL_SAMPLE_STATISTICS: dict[str, str] = {
         "clark_west_test",
         "diebold_mariano_test",
         "cusum_mean_test",
+        "estimate_factor_risk_model",
     )
 }
 
@@ -115,6 +116,7 @@ NOT_TIME_INDEXED: dict[str, str] = {
         "empirical_bayes_shrinkage",
         "AlphaDiagnosticReport",
         "CapacityReport",
+        "FactorRiskModel",
         "OptimizationResult",
         "WalkForwardAllocationResult",
         "BacktestResult",

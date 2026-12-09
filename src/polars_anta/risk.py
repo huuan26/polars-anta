@@ -45,7 +45,9 @@ class FactorRiskModel:
 
         Only assets with both last-date exposures and a specific variance are included.
         """
-        joined = self.exposures.join(self.specific_variance, on=self.asset_col, how="inner")
+        joined = self.exposures.join(self.specific_variance, on=self.asset_col, how="inner").sort(
+            self.asset_col
+        )
         b = joined.select(self.factor_names).to_numpy().astype(np.float64)
         d = joined["specific_variance"].to_numpy().astype(np.float64)
         cov = b @ self.factor_covariance @ b.T + np.diag(d)
@@ -214,6 +216,11 @@ def estimate_factor_risk_model(
     for a, b in pairs:
         xtwx[:, a, b] = xtwx[:, b, a] = sums[f"xx{a}_{b}"].to_numpy()
     xtwy = np.column_stack([sums[f"xy{a}"].to_numpy() for a in range(k)])
+    # Divide by each date's total weight (the market diagonal) so the pinned 1.0 of an absent
+    # industry is on the same scale as the rest for pinv's rcond; the solution is unchanged.
+    total = xtwx[:, 0, 0]
+    xtwx = xtwx / total[:, None, None]
+    xtwy = xtwy / total[:, None]
 
     n_ind = len(ind_names)
     ind_slice = slice(1, 1 + n_ind)
@@ -294,6 +301,7 @@ def estimate_factor_risk_model(
         specific.group_by(asset_col)
         .agg(
             pl.col("specific_return")
+            .sort_by(time_col)
             .ewm_var(half_life=specific_half_life, adjust=True, bias=False)
             .last()
             .alias("_anta_var"),

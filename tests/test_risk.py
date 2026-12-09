@@ -104,6 +104,21 @@ def test_absent_industry_gets_null_return_and_others_unchanged() -> None:
     )
 
 
+@pytest.mark.parametrize("scale", [1e-20, 1e14])
+def test_factor_returns_do_not_depend_on_the_scale_of_the_weights(scale: float) -> None:
+    # Date 10 has no "util" row, so its pinned diagonal of 1 sits beside weight-sized entries.
+    df, _ = _panel(noise=0.02, seed=3)
+    df = df.filter(~((pl.col("date") == 10) & (pl.col("sector") == "util")))
+    base = _fit(df)
+    scaled = _fit(df.with_columns(pl.col("cap") * scale))
+    np.testing.assert_allclose(
+        scaled.factor_returns.select(base.factor_names).fill_null(0.0).to_numpy(),
+        base.factor_returns.select(base.factor_names).fill_null(0.0).to_numpy(),
+        rtol=1e-9,
+        atol=1e-15,
+    )
+
+
 def test_factor_returns_do_not_depend_on_later_rows() -> None:
     df, _ = _panel(noise=0.02, seed=2)
     full = _fit(df).factor_returns

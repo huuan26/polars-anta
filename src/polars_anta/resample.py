@@ -99,10 +99,14 @@ def _prepare_information_bar_frame(
     return working_df, schema, gb_cols
 
 
-def _bucket_id_from_cumulative(cum_expr: pl.Expr, threshold: float) -> pl.Expr:
-    """Assign integer bar bucket IDs from cumulative volume or notional flow."""
+def _bucket_id_from_cumulative(cum_before_expr: pl.Expr, threshold: float) -> pl.Expr:
+    """Assign integer bar bucket IDs from the cumulative flow *before* each row.
+
+    Bucketing on the flow before the row puts the row that reaches the threshold in the bar it
+    completes, so a bar is closed and stamped by its own last row, never by a later one.
+    """
     return (
-        ((cum_expr * (1.0 - 1e-12)) / float(threshold))
+        (cum_before_expr / float(threshold))
         .floor()
         .clip(lower_bound=0.0)
         .fill_null(0.0)
@@ -452,7 +456,8 @@ def resample_volume_bars(
     )
 
     v_clean = pl.col(volume_col).cast(pl.Float64).fill_null(0.0).clip(lower_bound=0.0)
-    cum_v = v_clean.cum_sum().over(gb_cols) if gb_cols else v_clean.cum_sum()
+    cum_v = v_clean.cum_sum().shift(1, fill_value=0.0)
+    cum_v = cum_v.over(gb_cols) if gb_cols else cum_v
     aggs = _build_information_bar_aggs(
         schema, time_col, open_col, high_col, low_col, close_col, volume_col, label, additional_aggs
     )
@@ -516,7 +521,8 @@ def resample_dollar_bars(
         * pl.col(volume_col).cast(pl.Float64).fill_null(0.0).clip(lower_bound=0.0)
         * float(multiplier)
     )
-    cum_dvol = dvol_expr.cum_sum().over(gb_cols) if gb_cols else dvol_expr.cum_sum()
+    cum_dvol = dvol_expr.cum_sum().shift(1, fill_value=0.0)
+    cum_dvol = cum_dvol.over(gb_cols) if gb_cols else cum_dvol
     aggs = _build_information_bar_aggs(
         schema,
         time_col,

@@ -413,6 +413,37 @@ def test_resample_dollar_bars():
         resample_dollar_bars(df, threshold=1000.0, group_by="missing")
 
 
+def test_information_bars_are_closed_by_the_row_that_reaches_the_threshold():
+    """Issue #80: the row that crosses the threshold closes its bar instead of opening the next."""
+    df = pl.DataFrame(
+        {
+            "ticker": ["A"] * 4 + ["B"] * 4,
+            "date": [1, 2, 3, 4] * 2,
+            "close": [10.0, 11.0, 12.0, 13.0] * 2,
+            "volume": [60.0] * 4 + [250.0, 10.0, 10.0, 90.0],
+        }
+    )
+    columns = ["ticker", "date", "open", "close", "volume"]
+    vol = resample_volume_bars(df, 100.0, time_col="date", group_by="ticker")
+    assert vol.select(columns).rows() == [
+        ("A", 2, 10.0, 11.0, 120.0),
+        ("A", 4, 12.0, 13.0, 120.0),
+        ("B", 1, 10.0, 10.0, 250.0),
+        ("B", 4, 11.0, 13.0, 110.0),
+    ]
+    # Notional for B is 2500, 110, 120, 1170: the bars match the volume bars.
+    dollar = resample_dollar_bars(df, 1000.0, time_col="date", group_by="ticker")
+    assert dollar.select(columns).rows() == vol.select(columns).rows()
+    # A bar stamped at t is unchanged when the rows after t are dropped.
+    head = resample_volume_bars(
+        df.filter(pl.col("date") <= 2), 100.0, time_col="date", group_by="ticker"
+    )
+    assert head.filter(pl.col("volume") >= 100.0).select(columns).rows() == [
+        ("A", 2, 10.0, 11.0, 120.0),
+        ("B", 1, 10.0, 10.0, 250.0),
+    ]
+
+
 def test_resample_imbalance_bars():
     """Test Volume Imbalance Bars (VIB) and Tick Imbalance Bars (TIB)."""
     df = pl.DataFrame(

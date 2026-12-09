@@ -15,6 +15,7 @@ from . import (
     namespace,  # noqa: F401 - triggers Polars namespace registration
     portfolio,
     resample,
+    risk,
     stats,
     trend,
     volatility,
@@ -31,6 +32,7 @@ from .inference import *  # noqa: F403
 from .momentum import *  # noqa: F403
 from .portfolio import *  # noqa: F403
 from .resample import *  # noqa: F403
+from .risk import *  # noqa: F403
 from .stats import *  # noqa: F403
 from .trend import *  # noqa: F403
 from .volatility import *  # noqa: F403
@@ -54,4 +56,5 @@ __all__ = [
     *backtest.__all__,
     *resample.__all__,
     *inference.__all__,
+    *risk.__all__,
 ]

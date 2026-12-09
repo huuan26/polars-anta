@@ -125,6 +125,13 @@ def lowdin_matrix(
     return ortho * np.sqrt(float(n_obs - 1)) if standardize else ortho
 
 
+def _cross_mean(x: pl.Expr, over: str | list[str], weights: pl.Expr | None) -> pl.Expr:
+    """Cross-sectional mean over ``over``; weighted ``sum(w x) / sum(w)`` when weights are given."""
+    if weights is None:
+        return x.mean().over(over)
+    return (weights * x).sum().over(over) / weights.sum().over(over)
+
+
 def neutralize_panel(
     df: FrameType,
     factor_cols: Sequence[str],
@@ -134,8 +141,20 @@ def neutralize_panel(
     standardize: bool = True,
     ridge: float = 0.0,
     suffix: str = "_neut",
+    weights_col: str | None = None,
 ) -> FrameType:
-    """Simultaneously neutralize factors against categorical groups and continuous risks (FWL)."""
+    """Simultaneously neutralize factors against categorical groups and continuous risks (FWL).
+
+    :param weights_col: Optional regression weights for weighted least squares (WLS), e.g.
+        ``sqrt(market cap)`` or ``sqrt(ADV)``. Every cross-sectional mean becomes the weighted mean
+        ``sum(w x) / sum(w)``, so at each ``time_col`` the residual ``e`` satisfies
+        ``X' W e = 0`` for the intercept, the groups and ``risk_cols``. Rows whose weight is
+        missing, NaN, infinite or not positive are left out of the fit and get a null output.
+        Weights must already be known at ``t`` (lag them to ``t - 1`` yourself). ``None`` keeps
+        equal weights. With ``standardize=True`` the residual is still scaled by its
+        equal-weight standard deviation at each ``time_col``, as in the unweighted path; a
+        per-date scalar leaves ``X' W e = 0`` intact.
+    """
     factors: list[str] = list(factor_cols)
     if not factors:
         raise ValueError("factor_cols must contain at least one column name")
@@ -158,37 +177,48 @@ def neutralize_panel(
         if risks
         else pl.lit(True)
     )
+    weight_valid = (
+        (
+            pl.col(weights_col).cast(pl.Float64).is_finite()
+            & pl.col(weights_col).cast(pl.Float64).gt(0.0)
+        ).fill_null(False)
+        if weights_col is not None
+        else pl.lit(True)
+    )
     demean_over = [time_col, *groups] if groups else [time_col]
     out_exprs: list[pl.Expr] = []
 
     for f in factors:
-        valid = pl.col(f"_anta_clean_{f}").is_not_null() & risk_valid
+        valid = pl.col(f"_anta_clean_{f}").is_not_null() & risk_valid & weight_valid
+        w = (
+            pl.when(valid).then(pl.col(weights_col).cast(pl.Float64)).otherwise(None)
+            if weights_col is not None
+            else None
+        )
         f_masked = pl.when(valid).then(pl.col(f"_anta_clean_{f}")).otherwise(None)
-        y_res = f_masked - f_masked.mean().over(demean_over)
+        y_res = f_masked - _cross_mean(f_masked, demean_over, w)
 
         if risks:
             u_list = [
                 pl.when(valid).then(pl.col(f"_anta_clean_{r}")).otherwise(None)
-                - pl.when(valid)
-                .then(pl.col(f"_anta_clean_{r}"))
-                .otherwise(None)
-                .mean()
-                .over(demean_over)
+                - _cross_mean(
+                    pl.when(valid).then(pl.col(f"_anta_clean_{r}")).otherwise(None), demean_over, w
+                )
                 for r in risks
             ]
             for j, q_j in enumerate(u_list):
-                var_q = (q_j * q_j).mean().over(time_col)
+                var_q = _cross_mean(q_j * q_j, time_col, w)
                 denom = var_q + float(ridge)
                 beta_y = (
                     pl.when(var_q > 1e-15)
-                    .then((y_res * q_j).mean().over(time_col) / denom)
+                    .then(_cross_mean(y_res * q_j, time_col, w) / denom)
                     .otherwise(0.0)
                 )
                 y_res = y_res - beta_y * q_j
                 for m in range(j + 1, len(u_list)):
                     beta_m = (
                         pl.when(var_q > 1e-15)
-                        .then((u_list[m] * q_j).mean().over(time_col) / denom)
+                        .then(_cross_mean(u_list[m] * q_j, time_col, w) / denom)
                         .otherwise(0.0)
                     )
                     u_list[m] = u_list[m] - beta_m * q_j

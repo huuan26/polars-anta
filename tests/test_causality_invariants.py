@@ -351,23 +351,7 @@ BAR_CASES: dict[str, tuple[Callable[[pl.DataFrame], pl.DataFrame], list[str]]] =
 }
 
 
-# Volume and dollar bars assign a row to bar floor(cumulative / threshold), so the row that
-# crosses the threshold opens the next bar: each bar is closed by a later row but stamped with
-# its own last row (issue #80). Strict, so the fix flips these to failures.
-BAR_LOOK_AHEAD = pytest.mark.xfail(
-    strict=True, reason="bar is closed by the following row (one-bar look-ahead in the stamp)"
-)
-
-
-@pytest.mark.parametrize(
-    "name",
-    [
-        pytest.param(name, marks=BAR_LOOK_AHEAD)
-        if name in ("resample_volume_bars", "resample_dollar_bars")
-        else name
-        for name in sorted(BAR_CASES)
-    ],
-)
+@pytest.mark.parametrize("name", sorted(BAR_CASES))
 def test_completed_bars_before_t_star_ignore_later_rows(name: str) -> None:
     run, columns = BAR_CASES[name]
     full = prefix_rows(run(PANEL), columns)

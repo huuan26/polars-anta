@@ -385,6 +385,7 @@ def test_yang_zhang_requires_period_gt_one():
 
 
 def test_yang_zhang_warmup_rows_are_zero():
+    # `period` overnight returns need `period + 1` bars, so the first `period` rows warm up.
     period = 4
     vals = (
         _yz_frame()
@@ -394,8 +395,31 @@ def test_yang_zhang_warmup_rows_are_zero():
         .to_list()
     )
 
-    assert vals[: period - 1] == [0.0] * (period - 1)
-    assert all(v is not None and v > 0.0 for v in vals[period - 1 :])
+    assert vals[:period] == [0.0] * period
+    assert all(v is not None and v > 0.0 for v in vals[period:])
+
+
+def test_historical_volatility_first_window_needs_period_returns():
+    # The first bar has no return, so the first value needs `period + 1` closes.
+    closes = [100.0, 101.0, 99.5, 102.0, 103.0, 101.5, 104.0]
+    period = 3
+    hv = pl.DataFrame({"close": closes}).select(
+        historical_volatility("close", period=period).alias("hv")
+    )["hv"]
+
+    assert hv[:period].to_list() == [None] * period
+    for i in range(period, len(closes)):
+        returns = [math.log(closes[j] / closes[j - 1]) for j in range(i - period + 1, i + 1)]
+        expected = math.sqrt(_var(returns)) * math.sqrt(252) * 100.0
+        assert hv[i] == pytest.approx(expected, rel=1e-12)
+
+
+def test_historical_volatility_first_window_per_ticker():
+    closes = [100.0, 101.0, 99.5, 102.0, 103.0]
+    df = pl.DataFrame({"t": ["A"] * 5 + ["B"] * 5, "close": closes * 2})
+    hv = df.with_columns(historical_volatility("close", period=3).over("t").alias("hv"))
+    for ticker in ("A", "B"):
+        assert hv.filter(pl.col("t") == ticker)["hv"].to_list()[:3] == [None] * 3
 
 
 def test_yang_zhang_comparable_to_garman_klass():

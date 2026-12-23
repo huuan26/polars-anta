@@ -261,6 +261,11 @@ def natr(
     return pl.when(c > 0.0).then(100.0 * atr_val / c).otherwise(0.0)
 
 
+def _is_first_bar() -> pl.Expr:
+    """True on the first row of the frame, or of each group under ``.over()``."""
+    return pl.int_range(pl.len()) == 0
+
+
 def historical_volatility(
     close: IntoExpr,
     period: int = 20,
@@ -278,7 +283,14 @@ def historical_volatility(
     check_period(period, 2)
     c = parse_expr(close)
     prev_c = c.shift(1)
-    log_return = pl.when((c > 0.0) & (prev_c > 0.0)).then((c / prev_c).log()).otherwise(0.0)
+    # The first bar has no return: a 0.0 there would let the first window count it.
+    log_return = (
+        pl.when(_is_first_bar())
+        .then(None)
+        .when((c > 0.0) & (prev_c > 0.0))
+        .then((c / prev_c).log())
+        .otherwise(0.0)
+    )
     ann_factor = math.sqrt(float(trading_periods)) * 100.0
     return log_return.rolling_std(window_size=period) * ann_factor
 
@@ -424,7 +436,13 @@ def yang_zhang_volatility(
     prev_c = c.shift(1)
 
     valid, rs_term = _rogers_satchell_term(o, hi, lo, c)
-    overnight = pl.when(valid & (prev_c > 0.0)).then((o / prev_c).log()).otherwise(0.0)
+    overnight = (
+        pl.when(_is_first_bar())
+        .then(None)
+        .when(valid & (prev_c > 0.0))
+        .then((o / prev_c).log())
+        .otherwise(0.0)
+    )
     intraday = pl.when(valid).then((c / o).log()).otherwise(0.0)
 
     k = 0.34 / (1.34 + float(period + 1) / float(period - 1))

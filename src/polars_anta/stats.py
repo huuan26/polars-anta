@@ -76,7 +76,8 @@ def skewness(
     """Rolling Skewness.
 
     Measures the asymmetry of the rolling return or price distribution.
-    Computed via pure vectorized Polars polynomial expansion.
+    Each window is centred on its own mean before the moments are taken,
+    so a large level (a price of 50,000 moving by cents) does not cancel them.
 
     Two estimators are available:
 
@@ -96,14 +97,13 @@ def skewness(
     """
     if not bias and period < 3:
         raise ValueError("skewness requires period >= 3 when bias=False")
-    c = parse_expr(close)
-    mu = c.rolling_mean(window_size=period)
-    mean_sq = (c**2).rolling_mean(window_size=period)
-    mean_cube = (c**3).rolling_mean(window_size=period)
 
-    variance = (mean_sq - mu**2).clip(lower_bound=1e-12)
-    m3 = mean_cube - 3.0 * mu * mean_sq + 2.0 * (mu**3)
-    g1 = m3 / (variance * variance.sqrt())
+    def _g1(w: np.ndarray) -> np.ndarray:
+        dev = w - w.mean(axis=1, keepdims=True)
+        variance = np.maximum((dev**2).mean(axis=1), 1e-12)
+        return (dev**3).mean(axis=1) / (variance * np.sqrt(variance))
+
+    g1 = map_sliding_windows(close, period, _g1)
     if bias:
         return g1
     n = float(period)
@@ -118,7 +118,8 @@ def kurtosis(
     """Rolling Excess Kurtosis.
 
     Measures the tail heaviness of the rolling distribution relative to
-    normal. Computed via pure vectorized Polars polynomial expansion.
+    normal. Each window is centred on its own mean before the moments are
+    taken, so a large level does not cancel them.
 
     Two estimators are available:
 
@@ -140,15 +141,13 @@ def kurtosis(
     """
     if not bias and period < 4:
         raise ValueError("kurtosis requires period >= 4 when bias=False")
-    c = parse_expr(close)
-    mu = c.rolling_mean(window_size=period)
-    mean_sq = (c**2).rolling_mean(window_size=period)
-    mean_cube = (c**3).rolling_mean(window_size=period)
-    mean_quad = (c**4).rolling_mean(window_size=period)
 
-    variance = (mean_sq - mu**2).clip(lower_bound=1e-12)
-    m4 = mean_quad - 4.0 * mu * mean_cube + 6.0 * (mu**2) * mean_sq - 3.0 * (mu**4)
-    g2 = (m4 / (variance**2)) - 3.0
+    def _g2(w: np.ndarray) -> np.ndarray:
+        dev = w - w.mean(axis=1, keepdims=True)
+        variance = np.maximum((dev**2).mean(axis=1), 1e-12)
+        return (dev**4).mean(axis=1) / variance**2 - 3.0
+
+    g2 = map_sliding_windows(close, period, _g2)
     if bias:
         return g2
     n = float(period)

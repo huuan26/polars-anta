@@ -286,6 +286,20 @@ def test_kurtosis_matches_numpy(bias: bool):
     assert got == pytest.approx(expected, rel=1e-10, abs=1e-10)
 
 
+@pytest.mark.parametrize("bias", [True, False])
+@pytest.mark.parametrize("level", [1e4, 5e4])
+def test_skewness_and_kurtosis_hold_at_a_large_price_level(level: float, bias: bool):
+    # Raw moments (E[x^3] - 3 mu E[x^2] + ...) cancel when the level dwarfs the
+    # spread: at 5e4 with a spread of 0.5 they returned the wrong sign.
+    window = [level + d for d in (0.31, -0.42, 0.05, 0.77, -0.18, -0.6, 0.12, 0.44)]
+    df = pl.DataFrame({"x": window})
+    period = len(window)
+    skew = df.select(skewness("x", period=period, bias=bias).alias("s"))["s"][-1]
+    kurt = df.select(kurtosis("x", period=period, bias=bias).alias("k"))["k"][-1]
+    assert skew == pytest.approx(_numpy_skew(window, bias), rel=1e-6)
+    assert kurt == pytest.approx(_numpy_excess_kurtosis(window, bias), rel=1e-6)
+
+
 def test_skewness_default_is_adjusted_sample():
     df = pl.DataFrame({"x": BIAS_WINDOW})
     default = df.select(skewness("x", period=5).alias("s"))["s"][-1]
